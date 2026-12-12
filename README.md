@@ -13,51 +13,59 @@ Every push to `main` is built automatically by GitHub Actions and published as a
 
 ## ✨ Features
 
-**Projects**
-- Multiple projects, auto-saved, rename / delete
-- Import videos and photos from the gallery (system photo picker)
+**Projects & templates**
+- Multiple auto-saved projects, rename / delete, undo / redo for every edit
+- 10 one-tap templates: Cinematic, Vlog, Retro VHS, Fast montage, Travel, Birthday, Minimal, Reels hook, Noir, Dreamy
 
 **Timeline (CapCut-style)**
-- Fixed centre playhead, scroll to scrub, zoom in/out
-- Film-strip thumbnails, text track and audio track
-- Undo / redo for every edit
+- Fixed centre playhead, scroll to scrub, pinch or +/− to zoom
+- Drag the white handles on a selected clip to trim
+- Film-strip thumbnails, text/overlay lane, one lane per audio track (drag to move), beat markers
+- Tap the marker between two clips to set the transition
 
 **Clip editing**
-- Split at playhead · Trim (range slider) · Delete · Duplicate · Reorder
-- Speed 0.25×–4× (pitch preserved)
-- Volume 0–200 %, mute
-- Rotate 90°, mirror, flip
-- Fit / Fill (crop) to canvas
-- Freeze frame (inserts a 3 s still at the playhead)
+- Split · Trim · Delete · Duplicate · Reorder · Freeze frame · Reverse
+- Speed 0.25×–4× plus speed curves (Montage, Hero, Bullet, Jump cut, Flash in/out, Ramp up/down)
+- Volume 0–200 %, mute, fade in / fade out (picture and sound)
+- Rotate, mirror, flip, Fit / Fill
 - Photo clips with adjustable duration
 
-**Look**
-- 15 filters: Vivid, Pop, Warm, Golden, Cool, Teal, Film, Fade, Vintage, Sepia, Drama, Mono, Noir, Invert…
-- Adjust: brightness, contrast, saturation
-- "Apply to all clips" for filters and adjustments
-- Live preview of filters and transforms
+**Transitions & animation**
+- 9 transitions: Fade, Flash, Zoom, Shrink, Push left/right/up/down, Spin
+- In / Out animations: fade, zoom, slide, spin, bounce
+- Motion (keyframed across the clip): Ken Burns in/out, pan, pulse, sway, shake
 
-**Text & stickers**
-- Text layers with colour, size, bold, background box
-- Drag text directly on the preview; quick "Center" / "Caption" positions
-- Copy a text layer to all clips
-- 64 emoji stickers
+**Look**
+- 15 colour filters + brightness / contrast / saturation
+- 14 GPU video effects: Glitch, VHS, Old film, Grain, Vignette, Glow, Cinema bars, RGB split, Shake, Pixelate, Soft blur, Mirror, Neon edges, Rainbow
+- Canvas background: black or blurred copy of the clip
+
+**Text, captions & stickers**
+- 9 fonts, colours, size, bold, outline, shadow, box
+- Text animations: fade, typewriter, pop, rise; set when each text appears and disappears
+- **Auto-captions** fully offline (Vosk): English (US/India), Hindi, Telugu, Gujarati, Spanish, French, German, Portuguese, Russian
+- 70+ emoji stickers, drag anything on the preview
+
+**Overlays (picture in picture)**
+- Photo or video on top of a clip, size / opacity / position
+- Green-screen chroma key and on-device AI background removal (ML Kit)
 
 **Audio**
-- Background music from any audio file, auto-loops, volume control
-- "Mute original" in one tap
+- Multiple tracks: music, voiceover recording, 12 built-in sound effects, any audio file
+- Extract a clip's sound to its own track
+- Per-track volume, fades, trim, loop, position
+- Beat detection and **auto beat sync** (cut on every 1 / 2 / 4 beats)
 
-**Canvas & export**
-- Aspect ratios: 9:16, 16:9, 1:1, 4:5, 3:4, 4:3, 21:9 (letter-boxed or filled)
-- Export 480p / 720p / 1080p / 2K / 4K, H.264 + AAC MP4
-- Saved to `Movies/OpenCut`, with Play and Share buttons
+**Export**
+- Video: 480p – 4K, frame rate (original / 24 / 30), quality, H.264 MP4, no watermark
+- Animated GIF, or audio-only (.m4a)
+- Saved to Movies / Pictures / Music → OpenCut, with Open and Share
 
-## 🚧 Not included (yet)
+## 🚧 Not included
 
-CapCut's cloud/AI features need proprietary servers and models, so these aren't in OpenCut:
-auto-captions, AI background removal, AI effects/avatars, template marketplace, licensed music
-and sticker libraries, keyframe animation, transitions between clips, picture-in-picture overlays,
-reverse playback and chroma key. Pull requests welcome!
+CapCut's cloud-only features (licensed music and sticker libraries, online template store, AI avatars,
+cloud storage) need proprietary servers and aren't part of OpenCut. Transitions are "dip" style
+(one clip leaves, the next arrives) rather than true cross-dissolves.
 
 ## 🛠 Build it yourself
 
@@ -76,7 +84,7 @@ The APK is written to `app/build/outputs/apk/release/`.
 
 ## Tech
 
-Kotlin 2.0 · Jetpack Compose (Material 3) · Media3 1.4 (ExoPlayer, Transformer, Effect) ·
+Kotlin 2.0 · Jetpack Compose (Material 3) · Media3 1.4 (ExoPlayer, Transformer, Effect) · Vosk · ML Kit ·
 minSdk 29 · targetSdk 34
 
 ## License
