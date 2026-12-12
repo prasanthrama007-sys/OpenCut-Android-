@@ -127,7 +127,7 @@ fun HomeScreen(vm: EditorViewModel, onOpen: (String) -> Unit) {
                 }
                 item(span = { GridItemSpan(2) }) { Spacer(Modifier.height(80.dp)) }
             }
-            if (busy) {
+            if (busy != null) {
                 Box(Modifier.fillMaxSize().background(Color(0x99000000)), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = Accent)
                 }

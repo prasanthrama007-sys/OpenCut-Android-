@@ -10,7 +10,8 @@ import android.provider.OpenableColumns
 import android.util.LruCache
 import com.opencut.editor.model.Clip
 import com.opencut.editor.model.ClipType
-import com.opencut.editor.model.MusicTrack
+import com.opencut.editor.model.AudioTrack
+import com.opencut.editor.model.OverlayItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -41,24 +42,84 @@ object MediaProbe {
         }
     }
 
+    /** Display size (rotation applied) of a video or photo; (0, 0) when unknown. */
+    fun dimensions(context: Context, uri: Uri, isImage: Boolean): Pair<Int, Int> {
+        if (isImage) {
+            return try {
+                val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, o) }
+                var w = o.outWidth
+                var h = o.outHeight
+                val orientation = context.contentResolver.openInputStream(uri)?.use {
+                    androidx.exifinterface.media.ExifInterface(it).getAttributeInt(
+                        androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                        androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL,
+                    )
+                } ?: androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+                if (orientation == androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 ||
+                    orientation == androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270
+                ) {
+                    val t = w; w = h; h = t
+                }
+                Pair(maxOf(w, 0), maxOf(h, 0))
+            } catch (_: Exception) {
+                Pair(0, 0)
+            }
+        }
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(context, uri)
+            val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (rot == 90 || rot == 270) Pair(h, w) else Pair(w, h)
+        } catch (_: Exception) {
+            Pair(0, 0)
+        } finally {
+            try { r.release() } catch (_: Exception) {}
+        }
+    }
+
+    fun isImage(context: Context, uri: Uri): Boolean {
+        val mime = context.contentResolver.getType(uri) ?: ""
+        if (mime.startsWith("image")) return true
+        if (mime.isNotEmpty()) return false
+        val s = uri.toString().lowercase()
+        return s.endsWith(".jpg") || s.endsWith(".png") || s.endsWith(".jpeg") || s.endsWith(".webp")
+    }
+
     /** Builds a clip from a picked uri. Runs blocking I/O: call off the main thread. */
     fun toClip(context: Context, uri: Uri): Clip? {
         takePermission(context, uri)
-        val mime = context.contentResolver.getType(uri) ?: ""
-        val isImage = mime.startsWith("image") ||
-            (mime.isEmpty() && uri.toString().lowercase().let { it.endsWith(".jpg") || it.endsWith(".png") || it.endsWith(".jpeg") || it.endsWith(".webp") })
-        return if (isImage) {
+        val image = isImage(context, uri)
+        val (w, h) = dimensions(context, uri, image)
+        return if (image) {
             Clip(
                 uri = uri.toString(),
                 type = ClipType.IMAGE,
                 sourceDurationMs = IMAGE_SOURCE_DURATION_MS,
                 trimStartMs = 0,
                 trimEndMs = DEFAULT_IMAGE_MS,
+                srcW = w,
+                srcH = h,
             )
         } else {
             val d = durationMs(context, uri)
             if (d <= 0) return null
-            Clip(uri = uri.toString(), type = ClipType.VIDEO, sourceDurationMs = d, trimStartMs = 0, trimEndMs = d)
+            Clip(uri = uri.toString(), type = ClipType.VIDEO, sourceDurationMs = d, trimStartMs = 0, trimEndMs = d, srcW = w, srcH = h)
+        }
+    }
+
+    fun toOverlay(context: Context, uri: Uri): OverlayItem? {
+        takePermission(context, uri)
+        val image = isImage(context, uri)
+        val (w, h) = dimensions(context, uri, image)
+        return if (image) {
+            OverlayItem(uri = uri.toString(), type = ClipType.IMAGE, srcW = w, srcH = h)
+        } else {
+            val d = durationMs(context, uri)
+            if (d <= 0) return null
+            OverlayItem(uri = uri.toString(), type = ClipType.VIDEO, srcW = w, srcH = h, srcDurationMs = d)
         }
     }
 
@@ -75,11 +136,21 @@ object MediaProbe {
         return uri.lastPathSegment ?: "Audio"
     }
 
-    fun toMusic(context: Context, uri: Uri): MusicTrack? {
+    fun toAudioTrack(context: Context, uri: Uri, kind: String = "music", startAtMs: Long = 0, loop: Boolean = false): AudioTrack? {
         takePermission(context, uri)
         val d = durationMs(context, uri)
         if (d <= 0) return null
-        return MusicTrack(uri = uri.toString(), name = displayName(context, uri), durationMs = d)
+        return AudioTrack(
+            uri = uri.toString(),
+            name = displayName(context, uri),
+            kind = kind,
+            sourceDurationMs = d,
+            trimStartMs = 0,
+            trimEndMs = d,
+            startAtMs = startAtMs,
+            loop = loop,
+            volume = if (kind == "music") 0.8f else 1f,
+        )
     }
 
     /** Grabs a full-quality frame from a video and stores it as a JPEG. Returns a file:// uri. */

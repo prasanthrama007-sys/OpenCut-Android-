@@ -72,6 +72,14 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.google.guava:guava:33.3.1-android")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+
+    // Offline speech recognition for auto-captions
+    implementation("net.java.dev.jna:jna:5.13.0@aar")
+    implementation("com.alphacephei:vosk-android:0.3.47@aar")
+
+    // On-device selfie segmentation for background removal
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-ui:$media3")

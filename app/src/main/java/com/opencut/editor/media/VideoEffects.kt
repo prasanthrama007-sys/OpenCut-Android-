@@ -7,6 +7,9 @@ import android.text.style.AbsoluteSizeSpan
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
+import android.text.style.CharacterStyle
+import android.text.style.TypefaceSpan
+import android.text.TextPaint
 import androidx.media3.common.Effect
 import androidx.media3.effect.Brightness
 import androidx.media3.effect.Contrast
@@ -103,18 +106,55 @@ object VideoEffects {
         return listOf(t)
     }
 
-    fun previewEffects(clip: Clip): List<Effect> = colorEffects(clip) + transformEffects(clip)
+    fun shaderEffects(clip: Clip): List<Effect> =
+        if (clip.effect == "none") emptyList() else listOf(FxEffect(clip.effect, clip.effectAmount.coerceIn(0.05f, 1f)))
 
-    fun textOverlay(t: TextItem, outputHeight: Int): TextOverlay {
-        val s = SpannableString(t.text.ifEmpty { " " })
+    fun previewEffects(clip: Clip): List<Effect> = colorEffects(clip) + transformEffects(clip) + shaderEffects(clip)
+
+    val fonts = listOf(
+        "default" to "Sans",
+        "black" to "Heavy",
+        "condensed" to "Condensed",
+        "serif" to "Serif",
+        "mono" to "Mono",
+        "cursive" to "Script",
+        "casual" to "Casual",
+        "thin" to "Thin",
+        "smallcaps" to "Small caps",
+    )
+
+    fun typeface(font: String): Typeface = when (font) {
+        "serif" -> Typeface.SERIF
+        "mono" -> Typeface.MONOSPACE
+        "cursive" -> Typeface.create("cursive", Typeface.NORMAL)
+        "condensed" -> Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+        "black" -> Typeface.create("sans-serif-black", Typeface.NORMAL)
+        "casual" -> Typeface.create("casual", Typeface.NORMAL)
+        "thin" -> Typeface.create("sans-serif-thin", Typeface.NORMAL)
+        "smallcaps" -> Typeface.create("sans-serif-smallcaps", Typeface.NORMAL)
+        else -> Typeface.DEFAULT
+    }
+
+    private class ShadowSpan(val radius: Float, val dx: Float, val dy: Float, val color: Int) : CharacterStyle() {
+        override fun updateDrawState(tp: TextPaint) {
+            tp.setShadowLayer(radius, dx, dy, color)
+        }
+    }
+
+    fun spannable(t: TextItem, text: String, alpha: Float, outputHeight: Int): SpannableString {
+        val s = SpannableString(text.ifEmpty { " " })
         val flags = Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-        s.setSpan(ForegroundColorSpan(t.color), 0, s.length, flags)
-        s.setSpan(AbsoluteSizeSpan((t.size * outputHeight).roundToInt().coerceAtLeast(8)), 0, s.length, flags)
+        val px = (t.size * outputHeight).roundToInt().coerceAtLeast(8)
+        val a = (alpha.coerceIn(0f, 1f) * 255).toInt()
+        val color = (t.color and 0x00FFFFFF) or (((t.color ushr 24) * a / 255) shl 24)
+        s.setSpan(ForegroundColorSpan(color), 0, s.length, flags)
+        s.setSpan(AbsoluteSizeSpan(px), 0, s.length, flags)
+        s.setSpan(TypefaceSpan(typeface(t.font)), 0, s.length, flags)
         if (t.bold) s.setSpan(StyleSpan(Typeface.BOLD), 0, s.length, flags)
-        if (t.background) s.setSpan(BackgroundColorSpan(0x99000000.toInt()), 0, s.length, flags)
-        val settings = OverlaySettings.Builder()
-            .setBackgroundFrameAnchor(t.x.coerceIn(-1f, 1f), t.y.coerceIn(-1f, 1f))
-            .build()
-        return TextOverlay.createStaticTextOverlay(s, settings)
+        if (t.background) s.setSpan(BackgroundColorSpan(((0x99 * a / 255) shl 24)), 0, s.length, flags)
+        val shadowAlpha = (a shl 24)
+        if (t.outline) s.setSpan(ShadowSpan(px * 0.12f, 0f, 0f, shadowAlpha), 0, s.length, flags)
+        else if (t.shadow) s.setSpan(ShadowSpan(px * 0.1f, px * 0.06f, px * 0.06f, ((0xAA * a / 255) shl 24)), 0, s.length, flags)
+        return s
     }
 }

@@ -1,18 +1,27 @@
 package com.opencut.editor
 
 import android.app.Application
+import android.media.MediaRecorder
 import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.opencut.editor.media.BeatDetector
+import com.opencut.editor.media.Captions
+import com.opencut.editor.media.ExportOptions
 import com.opencut.editor.media.MediaProbe
 import com.opencut.editor.media.PreviewController
+import com.opencut.editor.media.Reverser
+import com.opencut.editor.media.SoundFx
 import com.opencut.editor.media.VideoExporter
 import com.opencut.editor.model.Aspect
+import com.opencut.editor.model.AudioTrack
 import com.opencut.editor.model.Clip
 import com.opencut.editor.model.ClipType
-import com.opencut.editor.model.MusicTrack
+import com.opencut.editor.model.OverlayItem
 import com.opencut.editor.model.Project
 import com.opencut.editor.model.ProjectRepository
+import com.opencut.editor.model.Templates
 import com.opencut.editor.model.TextItem
 import com.opencut.editor.model.newId
 import kotlinx.coroutines.Dispatchers
@@ -24,16 +33,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-enum class Panel { TRIM, SPEED, VOLUME, FILTERS, ADJUST, TEXT, STICKERS, CANVAS, AUDIO }
+enum class Panel {
+    TRIM, SPEED, VOLUME, FILTERS, ADJUST, EFFECTS, ANIMATION, TRANSITION, TEXT, STICKERS, OVERLAY,
+    CAPTIONS, CANVAS, AUDIO, SFX, TEMPLATES
+}
 
 sealed interface ExportState {
     data object Idle : ExportState
     data class Running(val progress: Int) : ExportState
-    data class Done(val uri: Uri) : ExportState
+    data class Done(val uri: Uri, val mime: String) : ExportState
     data class Failed(val message: String) : ExportState
 }
 
@@ -52,11 +65,17 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val _selected = MutableStateFlow<String?>(null)
     val selectedClipId: StateFlow<String?> = _selected.asStateFlow()
 
+    private val _selectedAudio = MutableStateFlow<String?>(null)
+    val selectedAudioId: StateFlow<String?> = _selectedAudio.asStateFlow()
+
     private val _panel = MutableStateFlow<Panel?>(null)
     val panel: StateFlow<Panel?> = _panel.asStateFlow()
 
     private val _editingTextId = MutableStateFlow<String?>(null)
     val editingTextId: StateFlow<String?> = _editingTextId.asStateFlow()
+
+    private val _editingOverlayId = MutableStateFlow<String?>(null)
+    val editingOverlayId: StateFlow<String?> = _editingOverlayId.asStateFlow()
 
     private val _position = MutableStateFlow(0L)
     val position: StateFlow<Long> = _position.asStateFlow()
@@ -69,8 +88,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val _canRedo = MutableStateFlow(false)
     val canRedo: StateFlow<Boolean> = _canRedo.asStateFlow()
 
-    private val _busy = MutableStateFlow(false)
-    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+    private val _busy = MutableStateFlow<String?>(null)
+    /** Non-null while a long task runs; the text describes it. */
+    val busy: StateFlow<String?> = _busy.asStateFlow()
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
@@ -81,11 +101,17 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private val _export = MutableStateFlow<ExportState>(ExportState.Idle)
     val exportState: StateFlow<ExportState> = _export.asStateFlow()
 
+    private val _recording = MutableStateFlow(false)
+    val recording: StateFlow<Boolean> = _recording.asStateFlow()
+
     private val undoStack = ArrayList<Project>()
     private val redoStack = ArrayList<Project>()
     private var pending: Project? = null
     private var saveJob: Job? = null
     private var ticker: Job? = null
+    private var recorder: MediaRecorder? = null
+    private var recordFile: File? = null
+    private var recordStartMs = 0L
 
     // ---------------------------------------------------------------- projects
 
@@ -98,9 +124,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun createProject(uris: List<Uri>, onCreated: (String) -> Unit) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            _busy.value = true
+            _busy.value = "Importing…"
             val clips = withContext(Dispatchers.IO) { uris.mapNotNull { MediaProbe.toClip(getApplication(), it) } }
-            _busy.value = false
+            _busy.value = null
             if (clips.isEmpty()) {
                 toast("Could not read the selected media")
                 return@launch
@@ -146,8 +172,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             pending = null
             updateUndoFlags()
             _selected.value = null
+            _selectedAudio.value = null
             _panel.value = null
             _editingTextId.value = null
+            _editingOverlayId.value = null
             _export.value = ExportState.Idle
             _project.value = p
             preview.update(p, immediate = true)
@@ -157,6 +185,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun close() {
+        if (_recording.value) stopRecording()
         ticker?.cancel()
         preview.pause()
         val p = _project.value
@@ -173,8 +202,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         ticker?.cancel()
         ticker = viewModelScope.launch {
             while (isActive) {
-                _position.value = preview.currentGlobalMs()
+                val pos = preview.currentGlobalMs()
+                _position.value = pos
                 _playing.value = preview.player.isPlaying
+                preview.tick(pos)
                 delay(40)
             }
         }
@@ -205,12 +236,18 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         updateUndoFlags()
     }
 
+    private val clipPanels = setOf(
+        Panel.TRIM, Panel.SPEED, Panel.VOLUME, Panel.FILTERS, Panel.ADJUST, Panel.EFFECTS, Panel.ANIMATION,
+        Panel.TRANSITION, Panel.TEXT, Panel.STICKERS, Panel.OVERLAY,
+    )
+
     private fun setProject(p: Project) {
         _project.value = p
         if (_selected.value != null && p.clips.none { it.id == _selected.value }) {
             _selected.value = null
-            if (_panel.value != Panel.CANVAS && _panel.value != Panel.AUDIO) _panel.value = null
+            if (_panel.value in clipPanels) _panel.value = null
         }
+        if (_selectedAudio.value != null && p.audio.none { it.id == _selectedAudio.value }) _selectedAudio.value = null
         preview.update(p)
         persist(p)
         updateUndoFlags()
@@ -252,6 +289,24 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         _message.value = null
     }
 
+    private fun runBusy(label: String, block: suspend () -> Unit) {
+        viewModelScope.launch {
+            preview.pause()
+            _busy.value = label
+            try {
+                block()
+            } catch (e: Exception) {
+                toast(e.message ?: "Something went wrong")
+            } finally {
+                _busy.value = null
+            }
+        }
+    }
+
+    private fun setBusyText(text: String) {
+        viewModelScope.launch(Dispatchers.Main) { if (_busy.value != null) _busy.value = text }
+    }
+
     // ---------------------------------------------------------------- playback
 
     fun togglePlay() {
@@ -271,9 +326,16 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun select(id: String?) {
         _selected.value = if (_selected.value == id) null else id
+        _selectedAudio.value = null
         _editingTextId.value = null
-        val pnl = _panel.value
-        if (pnl != null && pnl != Panel.CANVAS && pnl != Panel.AUDIO) _panel.value = null
+        _editingOverlayId.value = null
+        if (_panel.value in clipPanels) _panel.value = null
+    }
+
+    fun selectAudio(id: String?) {
+        _selectedAudio.value = id
+        _selected.value = null
+        _panel.value = if (id != null) Panel.AUDIO else null
     }
 
     fun openPanel(panel: Panel) {
@@ -283,13 +345,14 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun closePanel() {
         _panel.value = null
         _editingTextId.value = null
+        _editingOverlayId.value = null
         commit()
     }
 
     fun clipAtPlayhead(): Clip? {
         val p = _project.value ?: return null
         val loc = p.locate(_position.value) ?: return p.clips.lastOrNull()
-        return p.clips[loc.first]
+        return p.clips[loc.index]
     }
 
     /** Selects the clip under the playhead (if nothing is selected) and returns it. */
@@ -302,22 +365,24 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         return c
     }
 
-    fun selectedClip(): Clip? {
-        val p = _project.value ?: return null
-        return p.clips.firstOrNull { it.id == _selected.value }
+    /** Selects clip [index] and opens the transition panel for the cut before it. */
+    fun editTransition(index: Int) {
+        val p = _project.value ?: return
+        val c = p.clips.getOrNull(index) ?: return
+        _selected.value = c.id
+        _selectedAudio.value = null
+        _panel.value = Panel.TRANSITION
     }
 
     // ---------------------------------------------------------------- clip operations
 
     fun addMedia(uris: List<Uri>) {
         if (uris.isEmpty() || _project.value == null) return
-        viewModelScope.launch {
-            _busy.value = true
+        runBusy("Importing…") {
             val newClips = withContext(Dispatchers.IO) { uris.mapNotNull { MediaProbe.toClip(getApplication(), it) } }
-            _busy.value = false
             if (newClips.isEmpty()) {
                 toast("Could not read the selected media")
-                return@launch
+                return@runBusy
             }
             val sel = _selected.value
             mutate { pr ->
@@ -336,7 +401,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         mutate { pr -> pr.copy(clips = pr.clips.map(f)) }
     }
 
-    private fun copyClip(c: Clip): Clip = c.copy(id = newId(), texts = c.texts.map { it.copy(id = newId()) })
+    private fun copyClip(c: Clip): Clip = c.copy(
+        id = newId(),
+        texts = c.texts.map { it.copy(id = newId()) },
+        overlays = c.overlays.map { it.copy(id = newId()) },
+    )
 
     fun split() {
         val p = _project.value ?: return
@@ -345,16 +414,35 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             toast("Move the playhead over a clip to split")
             return
         }
-        val (idx, local) = loc
-        val c = p.clips[idx]
-        val cut = c.trimStartMs + local
+        val c = p.clips[loc.index]
+        val cut = loc.mediaMs
         if (cut - c.trimStartMs < 100 || c.trimEndMs - cut < 100) {
             toast("Too close to the clip edge")
             return
         }
-        val a = c.copy(trimEndMs = cut)
-        val b = copyClip(c).copy(trimStartMs = cut)
-        mutate { pr -> pr.copy(clips = pr.clips.toMutableList().apply { set(idx, a); add(idx + 1, b) }) }
+        val local = loc.localMs
+        // Text and overlay layers keep their place on the timeline.
+        val a = c.copy(
+            trimEndMs = cut,
+            speedCurve = "none",
+            transitionIn = c.transitionIn,
+            animOut = "none",
+            fadeOutMs = 0,
+            texts = c.texts.filter { it.startMs < local }.map { if (it.endMs < 0 || it.endMs > local) it.copy(endMs = local) else it },
+            overlays = c.overlays.filter { it.startMs < local }.map { if (it.endMs < 0 || it.endMs > local) it.copy(endMs = local) else it },
+        )
+        val b = copyClip(c).copy(
+            trimStartMs = cut,
+            speedCurve = "none",
+            transitionIn = "none",
+            animIn = "none",
+            fadeInMs = 0,
+            texts = c.texts.filter { it.endMs < 0 || it.endMs > local }
+                .map { it.copy(id = newId(), startMs = (it.startMs - local).coerceAtLeast(0), endMs = if (it.endMs < 0) -1 else it.endMs - local) },
+            overlays = c.overlays.filter { it.endMs < 0 || it.endMs > local }
+                .map { it.copy(id = newId(), startMs = (it.startMs - local).coerceAtLeast(0), endMs = if (it.endMs < 0) -1 else it.endMs - local) },
+        )
+        mutate { pr -> pr.copy(clips = pr.clips.toMutableList().apply { set(loc.index, a); add(loc.index + 1, b) }) }
         _selected.value = b.id
     }
 
@@ -394,19 +482,17 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun freezeFrame() {
         val p = _project.value ?: return
         val loc = p.locate(_position.value) ?: return
-        val c = p.clips[loc.first]
+        val c = p.clips[loc.index]
         if (c.type != ClipType.VIDEO) {
             toast("Freeze frame works on video clips")
             return
         }
-        val cut = c.trimStartMs + loc.second
-        viewModelScope.launch {
-            _busy.value = true
+        val cut = loc.mediaMs
+        runBusy("Grabbing frame…") {
             val frameUri = withContext(Dispatchers.IO) { MediaProbe.extractFrame(getApplication(), c.uri, cut) }
-            _busy.value = false
             if (frameUri == null) {
                 toast("Could not grab that frame")
-                return@launch
+                return@runBusy
             }
             var freezeId: String? = null
             mutate { pr ->
@@ -420,6 +506,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     sourceDurationMs = MediaProbe.IMAGE_SOURCE_DURATION_MS,
                     trimStartMs = 0,
                     trimEndMs = MediaProbe.DEFAULT_IMAGE_MS,
+                    srcW = cur.srcW,
+                    srcH = cur.srcH,
                     rotation = cur.rotation,
                     flipH = cur.flipH,
                     flipV = cur.flipV,
@@ -428,12 +516,14 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     brightness = cur.brightness,
                     contrast = cur.contrast,
                     saturation = cur.saturation,
+                    effect = cur.effect,
+                    effectAmount = cur.effectAmount,
                 )
                 freezeId = freeze.id
                 if (cut - cur.trimStartMs >= 100 && cur.trimEndMs - cut >= 100) {
-                    list[i] = cur.copy(trimEndMs = cut)
+                    list[i] = cur.copy(trimEndMs = cut, speedCurve = "none")
                     list.add(i + 1, freeze)
-                    list.add(i + 2, copyClip(cur).copy(trimStartMs = cut))
+                    list.add(i + 2, copyClip(cur).copy(trimStartMs = cut, speedCurve = "none", transitionIn = "none", texts = emptyList(), overlays = emptyList()))
                 } else {
                     list.add(i + 1, freeze)
                 }
@@ -448,7 +538,75 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         updateClip(id) { it.copy(rotation = (it.rotation + 90) % 360) }
     }
 
+    fun reverseSelected() {
+        val c = selectedClip() ?: return
+        if (c.type != ClipType.VIDEO) {
+            toast("Reverse works on video clips")
+            return
+        }
+        if (c.mediaDurationMs > 60_000) {
+            toast("Reverse works on clips up to 60 s — split or trim it first")
+            return
+        }
+        runBusy("Reversing… 0%") {
+            val result = withContext(Dispatchers.IO) {
+                Reverser.reverse(getApplication(), c) { p -> setBusyText("Reversing… $p%") }
+            }
+            if (result == null) {
+                toast("This video could not be reversed on your phone")
+                return@runBusy
+            }
+            val (uri, dur) = result
+            updateClip(c.id) {
+                it.copy(
+                    uri = uri, sourceDurationMs = dur, trimStartMs = 0, trimEndMs = dur, reversed = !it.reversed,
+                    speedCurve = "none", muted = true,
+                )
+            }
+            toast("Clip reversed (reversed clips are silent)")
+        }
+    }
+
+    fun extractAudio() {
+        val c = selectedClip() ?: return
+        if (c.type != ClipType.VIDEO) return
+        val p = _project.value ?: return
+        val idx = p.clips.indexOfFirst { it.id == c.id }
+        val track = AudioTrack(
+            uri = c.uri,
+            name = "Audio from clip ${idx + 1}",
+            kind = "extracted",
+            sourceDurationMs = c.sourceDurationMs,
+            trimStartMs = c.trimStartMs,
+            trimEndMs = c.trimEndMs,
+            startAtMs = p.clipStartMs(idx),
+            volume = c.volume.coerceAtMost(1f),
+        )
+        mutate { pr ->
+            pr.copy(
+                clips = pr.clips.map { if (it.id == c.id) it.copy(muted = true) else it },
+                audio = pr.audio + track,
+            )
+        }
+        toast("Audio extracted to its own track")
+    }
+
     fun setAspect(a: Aspect) = mutate { it.copy(aspect = a) }
+
+    fun setBackground(bg: String) = mutate { it.copy(background = bg) }
+
+    fun setBlur(v: Float, record: Boolean) = mutate(record) { it.copy(blur = v) }
+
+    fun applyTemplate(id: String) {
+        if (_project.value?.clips.isNullOrEmpty()) return
+        mutate { Templates.apply(id, it) }
+        toast("Template applied — undo to revert")
+    }
+
+    fun selectedClip(): Clip? {
+        val p = _project.value ?: return null
+        return p.clips.firstOrNull { it.id == _selected.value }
+    }
 
     // ---------------------------------------------------------------- text & stickers
 
@@ -461,7 +619,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             toast("Add a clip first")
             return null
         }
-        val t = TextItem(text = text, size = size, bold = bold)
+        val t = TextItem(text = text, size = size, bold = bold, shadow = true)
         updateClip(clip.id) { it.copy(texts = it.texts + t) }
         _editingTextId.value = t.id
         return t.id
@@ -491,32 +649,260 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val t = p.clips.firstOrNull { it.id == clipId }?.texts?.firstOrNull { it.id == textId } ?: return
         mutate { pr ->
             pr.copy(clips = pr.clips.map { c ->
-                if (c.id == clipId) c else c.copy(texts = c.texts + t.copy(id = newId()))
+                if (c.id == clipId) c else c.copy(texts = c.texts + t.copy(id = newId(), startMs = 0, endMs = -1))
             })
         }
         toast("Text added to all clips")
     }
 
-    // ---------------------------------------------------------------- music
+    /** Copies the style (font, colour, size, effects) of one text layer to every text layer. */
+    fun textStyleToAll(src: TextItem) {
+        mutate { pr ->
+            pr.copy(clips = pr.clips.map { c ->
+                c.copy(texts = c.texts.map {
+                    it.copy(
+                        color = src.color, size = src.size, bold = src.bold, background = src.background,
+                        font = src.font, outline = src.outline, shadow = src.shadow, anim = src.anim,
+                    )
+                })
+            })
+        }
+        toast("Style applied to all text")
+    }
 
-    fun setMusic(uri: Uri) {
-        viewModelScope.launch {
-            _busy.value = true
-            val m = withContext(Dispatchers.IO) { MediaProbe.toMusic(getApplication(), uri) }
-            _busy.value = false
-            if (m == null) {
-                toast("Could not read that audio file")
-                return@launch
+    // ---------------------------------------------------------------- overlays (picture in picture)
+
+    fun startEditingOverlay(id: String?) {
+        _editingOverlayId.value = id
+    }
+
+    fun addOverlay(uri: Uri) {
+        val clip = ensureSelection() ?: run {
+            toast("Add a clip first")
+            return
+        }
+        runBusy("Adding overlay…") {
+            val o = withContext(Dispatchers.IO) { MediaProbe.toOverlay(getApplication(), uri) }
+            if (o == null) {
+                toast("Could not read that file")
+                return@runBusy
             }
-            mutate { it.copy(music = m) }
+            updateClip(clip.id) { it.copy(overlays = it.overlays + o) }
+            _editingOverlayId.value = o.id
+            _panel.value = Panel.OVERLAY
         }
     }
 
-    fun updateMusic(record: Boolean = true, f: (MusicTrack) -> MusicTrack) {
-        mutate(record) { pr -> pr.copy(music = pr.music?.let(f)) }
+    fun updateOverlay(clipId: String, overlayId: String, record: Boolean = true, f: (OverlayItem) -> OverlayItem) {
+        updateClip(clipId, record) { c -> c.copy(overlays = c.overlays.map { if (it.id == overlayId) f(it) else it }) }
     }
 
-    fun removeMusic() = mutate { it.copy(music = null) }
+    fun deleteOverlay(clipId: String, overlayId: String) {
+        updateClip(clipId) { c -> c.copy(overlays = c.overlays.filterNot { it.id == overlayId }) }
+        if (_editingOverlayId.value == overlayId) _editingOverlayId.value = null
+    }
+
+    // ---------------------------------------------------------------- captions
+
+    fun isCaptionModelInstalled(lang: Captions.Lang) = Captions.isInstalled(getApplication(), lang)
+
+    fun autoCaptions(lang: Captions.Lang, style: TextItem, replaceExisting: Boolean) {
+        val p = _project.value ?: return
+        val videoClips = p.clips.filter { it.type == ClipType.VIDEO && !it.muted }
+        if (videoClips.isEmpty()) {
+            toast("Captions need a video clip with sound")
+            return
+        }
+        runBusy("Preparing speech model…") {
+            val ctx = getApplication<Application>()
+            if (!Captions.isInstalled(ctx, lang)) {
+                withContext(Dispatchers.IO) {
+                    Captions.download(ctx, lang) { pct -> setBusyText("Downloading ${lang.name} model… $pct%") }
+                }
+            }
+            val results = HashMap<String, List<TextItem>>()
+            for ((n, c) in videoClips.withIndex()) {
+                val items = withContext(Dispatchers.IO) {
+                    Captions.transcribe(ctx, lang, c, style) { pct ->
+                        setBusyText("Captioning clip ${n + 1}/${videoClips.size}… $pct%")
+                    }
+                }
+                results[c.id] = items
+            }
+            val count = results.values.sumOf { it.size }
+            if (count == 0) {
+                toast("No speech was recognised")
+                return@runBusy
+            }
+            mutate { pr ->
+                pr.copy(clips = pr.clips.map { c ->
+                    val add = results[c.id] ?: return@map c
+                    val keep = if (replaceExisting) c.texts.filterNot { it.anim == "caption" || isCaption(it) } else c.texts
+                    c.copy(texts = keep + add)
+                })
+            }
+            toast("Added $count captions")
+        }
+    }
+
+    private fun isCaption(t: TextItem) = t.y <= -0.6f && t.endMs > 0 && t.outline
+
+    fun removeCaptions() {
+        mutate { pr -> pr.copy(clips = pr.clips.map { c -> c.copy(texts = c.texts.filterNot { isCaption(it) }) }) }
+    }
+
+    // ---------------------------------------------------------------- audio tracks
+
+    fun addAudio(uri: Uri, kind: String = "music") {
+        val p = _project.value ?: return
+        runBusy("Adding audio…") {
+            val start = if (kind == "music") 0L else _position.value
+            val t = withContext(Dispatchers.IO) {
+                MediaProbe.toAudioTrack(getApplication(), uri, kind, start, loop = kind == "music" && p.audio.none { it.kind == "music" })
+            }
+            if (t == null) {
+                toast("Could not read that audio file")
+                return@runBusy
+            }
+            mutate { it.copy(audio = it.audio + t) }
+            selectAudio(t.id)
+        }
+    }
+
+    fun addSoundEffect(id: String) {
+        val p = _project.value ?: return
+        runBusy("Adding sound…") {
+            val f = withContext(Dispatchers.IO) { SoundFx.create(getApplication(), id) }
+            val dur = withContext(Dispatchers.IO) { MediaProbe.durationMs(getApplication(), Uri.fromFile(f)) }.coerceAtLeast(100)
+            val name = SoundFx.effects.firstOrNull { it.id == id }?.name ?: "Sound"
+            val t = AudioTrack(
+                uri = Uri.fromFile(f).toString(), name = name, kind = "sfx", sourceDurationMs = dur,
+                trimEndMs = dur, startAtMs = _position.value.coerceAtMost((p.durationMs - 100).coerceAtLeast(0)), volume = 1f,
+            )
+            mutate { it.copy(audio = it.audio + t) }
+            toast("$name added at the playhead")
+        }
+    }
+
+    fun updateAudio(id: String, record: Boolean = true, f: (AudioTrack) -> AudioTrack) {
+        mutate(record) { pr -> pr.copy(audio = pr.audio.map { if (it.id == id) f(it) else it }) }
+    }
+
+    fun removeAudio(id: String) {
+        mutate { pr -> pr.copy(audio = pr.audio.filterNot { it.id == id }) }
+        _selectedAudio.value = null
+    }
+
+    fun startRecording() {
+        if (_recording.value || _project.value == null) return
+        val ctx = getApplication<Application>()
+        val dir = File(ctx.filesDir, "voice").apply { mkdirs() }
+        val f = File(dir, "voice_${System.currentTimeMillis()}.m4a")
+        try {
+            val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else @Suppress("DEPRECATION") MediaRecorder()
+            r.setAudioSource(MediaRecorder.AudioSource.MIC)
+            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            r.setAudioSamplingRate(44100)
+            r.setAudioEncodingBitRate(128_000)
+            r.setOutputFile(f.absolutePath)
+            r.prepare()
+            r.start()
+            recorder = r
+            recordFile = f
+            recordStartMs = _position.value
+            _recording.value = true
+            preview.muted = true
+            preview.play()
+        } catch (e: Exception) {
+            toast("Could not start recording: ${e.message}")
+        }
+    }
+
+    fun stopRecording() {
+        val r = recorder ?: return
+        recorder = null
+        _recording.value = false
+        preview.pause()
+        preview.muted = false
+        try {
+            r.stop()
+        } catch (_: Exception) {
+        }
+        r.release()
+        val f = recordFile ?: return
+        viewModelScope.launch {
+            val dur = withContext(Dispatchers.IO) { MediaProbe.durationMs(getApplication(), Uri.fromFile(f)) }
+            if (dur <= 0) {
+                toast("Recording was too short")
+                return@launch
+            }
+            val count = (_project.value?.audio?.count { it.kind == "voice" } ?: 0) + 1
+            val t = AudioTrack(
+                uri = Uri.fromFile(f).toString(), name = "Voiceover $count", kind = "voice",
+                sourceDurationMs = dur, trimEndMs = dur, startAtMs = recordStartMs, volume = 1f,
+            )
+            mutate { it.copy(audio = it.audio + t) }
+            selectAudio(t.id)
+        }
+    }
+
+    fun detectBeats(trackId: String) {
+        val t = _project.value?.audio?.firstOrNull { it.id == trackId } ?: return
+        runBusy("Finding beats…") {
+            val beats = withContext(Dispatchers.IO) { BeatDetector.detect(getApplication(), t.uri, t.sourceDurationMs) }
+            if (beats.isEmpty()) {
+                toast("No clear beats found")
+                return@runBusy
+            }
+            updateAudio(trackId) { it.copy(beats = beats) }
+            toast("Found ${beats.size} beats")
+        }
+    }
+
+    /** Re-times the clips so every cut lands on a beat of the given track. */
+    fun beatSync(trackId: String, everyN: Int) {
+        val p = _project.value ?: return
+        val t = p.audio.firstOrNull { it.id == trackId } ?: return
+        if (t.beats.isEmpty()) {
+            toast("Find beats first")
+            return
+        }
+        // Beat times on the timeline (repeating when the track loops).
+        val timeline = ArrayList<Long>()
+        val horizon = p.durationMs * 3 + 60_000
+        var loopStart = t.startAtMs
+        do {
+            for (b in t.beats) {
+                if (b < t.trimStartMs || b >= t.trimEndMs) continue
+                timeline.add(loopStart + (b - t.trimStartMs))
+            }
+            loopStart += t.lengthMs
+        } while (t.loop && loopStart < horizon)
+        val beats = timeline.filterIndexed { i, _ -> i % everyN.coerceAtLeast(1) == 0 }.sorted()
+        if (beats.size < 2) {
+            toast("Not enough beats in this track")
+            return
+        }
+        mutate { pr ->
+            var cursor = 0L
+            val clips = pr.clips.map { c ->
+                val target = beats.firstOrNull { it >= cursor + 300 } ?: return@map c.also { cursor += it.durationMs }
+                val dur = target - cursor
+                val updated = if (c.type == ClipType.IMAGE) {
+                    c.copy(trimStartMs = 0, trimEndMs = dur)
+                } else {
+                    val media = (dur * c.speed).toLong()
+                    val end = (c.trimStartMs + media).coerceAtMost(c.sourceDurationMs)
+                    c.copy(speedCurve = "none", trimEndMs = end.coerceAtLeast(c.trimStartMs + 100))
+                }
+                cursor += updated.durationMs
+                updated
+            }
+            pr.copy(clips = clips)
+        }
+        toast("Clips synced to the beat")
+    }
 
     // ---------------------------------------------------------------- export
 
@@ -532,22 +918,23 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         _showExport.value = false
     }
 
-    fun export(shortSide: Int) {
+    fun export(options: ExportOptions) {
         val p = _project.value ?: return
         commit()
         preview.pause()
         _export.value = ExportState.Running(0)
         exporter.start(
             project = p,
-            shortSide = shortSide,
+            options = options,
             onProgress = { _export.value = ExportState.Running(it) },
-            onDone = { _export.value = ExportState.Done(it) },
+            onDone = { _export.value = ExportState.Done(it, VideoExporter.mimeFor(options.format)) },
             onFail = { _export.value = ExportState.Failed(it) },
         )
     }
 
     override fun onCleared() {
         exporter.cancel()
+        recorder?.release()
         preview.release()
         super.onCleared()
     }
