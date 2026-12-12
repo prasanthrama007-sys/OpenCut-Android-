@@ -50,8 +50,6 @@ sealed interface UpdateState {
     data object Checking : UpdateState
     data class UpToDate(val latest: String) : UpdateState
     data class Available(val release: Updater.Release) : UpdateState
-    data class Downloading(val release: Updater.Release, val progress: Int) : UpdateState
-    data class Ready(val release: Updater.Release, val file: File) : UpdateState
     data class Error(val message: String) : UpdateState
 }
 
@@ -69,7 +67,6 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _update = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val updateState: StateFlow<UpdateState> = _update.asStateFlow()
-    @Volatile private var cancelDownload = false
     val preview = PreviewController(app)
     private val exporter = VideoExporter(app)
 
@@ -146,7 +143,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             if (System.currentTimeMillis() - settings.lastUpdateCheck < 6 * 3600_000L) return
         }
         val st = _update.value
-        if (st is UpdateState.Checking || st is UpdateState.Downloading) return
+        if (st is UpdateState.Checking) return
         _update.value = UpdateState.Checking
         viewModelScope.launch {
             try {
@@ -168,45 +165,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         _update.value = UpdateState.Idle
     }
 
+    /** Opens the new APK in the browser to download; Android's normal installer takes it from there. */
     fun downloadUpdate(r: Updater.Release) {
-        cancelDownload = false
-        _update.value = UpdateState.Downloading(r, 0)
-        viewModelScope.launch {
-            try {
-                val f = withContext(Dispatchers.IO) {
-                    Updater.download(getApplication(), r, { p ->
-                        viewModelScope.launch(Dispatchers.Main) {
-                            if (_update.value is UpdateState.Downloading) _update.value = UpdateState.Downloading(r, p)
-                        }
-                    }, { cancelDownload })
-                }
-                _update.value = UpdateState.Ready(r, f)
-                installUpdate()
-            } catch (e: Exception) {
-                _update.value = if (cancelDownload) UpdateState.Available(r) else UpdateState.Error(e.message ?: "Download failed")
-            }
-        }
-    }
-
-    fun cancelUpdateDownload() {
-        cancelDownload = true
-    }
-
-    /** Returns false when the user must first allow installs from OpenCut. */
-    fun installUpdate(): Boolean {
-        val st = _update.value as? UpdateState.Ready ?: return true
-        val ctx = getApplication<Application>()
-        if (!Updater.canInstall(ctx)) {
-            toast("Allow OpenCut to install updates, then tap Install again")
-            Updater.openInstallPermissionSettings(ctx)
-            return false
-        }
-        return try {
-            Updater.install(ctx, st.file)
-            true
+        try {
+            Updater.openDownload(getApplication(), r)
+            toast("Downloading in your browser — open the file when it finishes to update")
         } catch (e: Exception) {
-            toast("Could not open the installer: ${e.message}")
-            false
+            toast("Could not open the browser: ${e.message}")
         }
     }
 

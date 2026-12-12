@@ -102,7 +102,7 @@ fun SettingsScreen(vm: EditorViewModel, onBack: () -> Unit) {
             Section("App updates") {
                 Text("Installed: OpenCut ${Updater.currentVersionName}", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Every change pushed to the GitHub repository is built into a new release. Update here to get it.",
+                    "Every change pushed to the GitHub repository becomes a new release. OpenCut checks for it and opens the download in your browser; you install it like any downloaded app, and your projects are kept.",
                     fontSize = 12.sp, color = Color.Gray,
                 )
                 when (val st = update) {
@@ -140,22 +140,9 @@ fun SettingsScreen(vm: EditorViewModel, onBack: () -> Unit) {
                             Button(
                                 onClick = { vm.downloadUpdate(st.release) },
                                 colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black),
-                            ) { Text("Download & install") }
+                            ) { Text("Download update") }
                             TextButton(onClick = { vm.skipUpdate(st.release) }) { Text("Skip this version") }
                         }
-                    }
-                    is UpdateState.Downloading -> {
-                        Text("Downloading ${st.release.tag}… ${st.progress}%")
-                        LinearProgressIndicator(progress = { st.progress / 100f }, modifier = Modifier.fillMaxWidth(), color = Accent)
-                        TextButton(onClick = { vm.cancelUpdateDownload() }) { Text("Cancel") }
-                    }
-                    is UpdateState.Ready -> {
-                        Text("${st.release.tag} downloaded.", color = Accent)
-                        Text("Your projects are kept when you update.", fontSize = 12.sp, color = Color.Gray)
-                        Button(
-                            onClick = { vm.installUpdate() },
-                            colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black),
-                        ) { Text("Install update") }
                     }
                     is UpdateState.Error -> {
                         Text(st.message, color = AccentPink, fontSize = 13.sp)

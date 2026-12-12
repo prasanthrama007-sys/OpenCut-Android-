@@ -4,12 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.provider.Settings
-import androidx.core.content.FileProvider
 import com.opencut.editor.BuildConfig
 import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -50,7 +46,7 @@ class AppSettings(context: Context) {
         set(v) = prefs.edit().putLong("text_ms", v).apply()
 }
 
-/** Checks the GitHub releases of the OpenCut repository and installs newer builds. */
+/** Checks the GitHub releases of the OpenCut repository for newer builds (never installs anything itself). */
 object Updater {
     const val REPO = "prasanthrama007-sys/OpenCut-Android-"
     const val REPO_URL = "https://github.com/$REPO"
@@ -113,73 +109,14 @@ object Updater {
 
     fun isNewer(r: Release) = r.versionCode > currentVersionCode
 
-    private fun updateDir(context: Context) = File(context.cacheDir, "updates").apply { mkdirs() }
-
-    /** Blocking download. Calls [onProgress] with 0..100. */
-    fun download(context: Context, r: Release, onProgress: (Int) -> Unit, isCancelled: () -> Boolean): File {
-        updateDir(context).listFiles()?.forEach { it.delete() }
-        val out = File(updateDir(context), "OpenCut-update.apk")
-        var url = URL(r.apkUrl)
-        var conn: HttpURLConnection
-        var redirects = 0
-        while (true) {
-            conn = url.openConnection() as HttpURLConnection
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 20000
-            conn.readTimeout = 30000
-            conn.setRequestProperty("User-Agent", "OpenCut-Android")
-            val code = conn.responseCode
-            if (code in 300..399 && redirects < 5) {
-                val loc = conn.getHeaderField("Location") ?: break
-                conn.disconnect()
-                url = URL(url, loc)
-                redirects++
-                continue
-            }
-            if (code !in 200..299) {
-                conn.disconnect()
-                throw IllegalStateException("Download failed (HTTP $code)")
-            }
-            break
-        }
-        try {
-            val total = conn.contentLengthLong.takeIf { it > 0 } ?: r.sizeBytes.coerceAtLeast(1)
-            conn.inputStream.use { input ->
-                FileOutputStream(out).use { fos ->
-                    val buf = ByteArray(64 * 1024)
-                    var done = 0L
-                    var last = -1
-                    while (true) {
-                        if (isCancelled()) throw IllegalStateException("Download cancelled")
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        fos.write(buf, 0, n)
-                        done += n
-                        val pct = (done * 100 / total).toInt().coerceIn(0, 100)
-                        if (pct != last) { last = pct; onProgress(pct) }
-                    }
-                }
-            }
-        } finally {
-            conn.disconnect()
-        }
-        return out
-    }
-
-    fun canInstall(context: Context): Boolean = context.packageManager.canRequestPackageInstalls()
-
-    fun openInstallPermissionSettings(context: Context) {
-        val i = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    /** Opens the APK download in the browser; the user installs it like any downloaded file. */
+    fun openDownload(context: Context, r: Release) {
+        val i = Intent(Intent.ACTION_VIEW, Uri.parse(r.apkUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(i)
     }
 
-    /** Opens the system installer for a downloaded APK. */
-    fun install(context: Context, apk: File) {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", apk)
-        val i = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun openReleasePage(context: Context, r: Release) {
+        val i = Intent(Intent.ACTION_VIEW, Uri.parse(r.pageUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(i)
     }
 }

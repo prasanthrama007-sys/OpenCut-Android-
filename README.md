@@ -14,7 +14,7 @@ Every push to `main` is built automatically by GitHub Actions and published as a
 ## ✨ Features
 
 **Settings & updates**
-- Built-in updater: Settings → Check for updates downloads and installs the newest GitHub release (optional automatic check)
+- Update checker: Settings → Check for updates finds the newest GitHub release and opens its download in your browser (OpenCut never installs apps itself)
 - Default export resolution / quality, default canvas, default photo and text lengths, cache cleanup
 
 **Projects & templates**
