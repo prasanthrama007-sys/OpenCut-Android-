@@ -244,8 +244,8 @@ object Anim {
         val start = item.startMs.coerceAtLeast(0)
         val end = if (item.endMs < 0) clipDur else min(item.endMs, clipDur)
         if (t < start || t >= end) return null
-        val since = t - start
-        val until = end - t
+        val since = t - start + item.leadMs
+        val until = end - t + item.tailMs
         return when (item.anim) {
             "fade" -> {
                 val a = min(1f, min(since / 400f, until / 400f))

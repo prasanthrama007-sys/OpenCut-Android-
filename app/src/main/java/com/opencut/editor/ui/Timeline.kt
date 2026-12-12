@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -30,30 +31,58 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.opencut.editor.EditorViewModel
+import com.opencut.editor.Panel
 import com.opencut.editor.model.AudioTrack
 import com.opencut.editor.model.Clip
 import com.opencut.editor.model.ClipType
 import com.opencut.editor.model.Project
+import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/** Packs time ranges into as few rows as possible (greedy). */
+private fun <T> packRows(items: List<T>, start: (T) -> Long, end: (T) -> Long): List<List<T>> {
+    val rows = ArrayList<ArrayList<T>>()
+    val rowEnds = ArrayList<Long>()
+    for (it in items.sortedBy(start)) {
+        val s = start(it)
+        val i = rowEnds.indexOfFirst { e -> e <= s }
+        if (i >= 0) {
+            rows[i].add(it)
+            rowEnds[i] = end(it)
+        } else {
+            rows.add(arrayListOf(it))
+            rowEnds.add(end(it))
+        }
+    }
+    return rows
+}
 
 /**
  * CapCut-style timeline: the playhead stays fixed in the centre and the tracks scroll beneath it.
- * Drag to scrub, pinch to zoom, drag the white handles of the selected clip to trim it.
+ * Overlay tracks, the main video track, then free tracks for text/stickers and audio. Every layer can be
+ * dragged to move it and (when selected) its edges dragged to change its length; "+" rows add a new layer
+ * at the playhead.
  */
 @Composable
 fun Timeline(
@@ -62,11 +91,12 @@ fun Timeline(
     positionMs: Long,
     selectedId: String?,
     selectedAudioId: String?,
+    selectedTextId: String?,
+    selectedOverlayId: String?,
     dpPerSecond: Float,
     onZoom: (Float) -> Unit,
     onSeek: (Long) -> Unit,
-    onAddMedia: () -> Unit,
-    onAddAudio: () -> Unit,
+    actions: PanelActions,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -90,7 +120,6 @@ fun Timeline(
             .fillMaxWidth()
             .background(Color(0xFF0B0B0D))
             .pointerInput(Unit) {
-                // Two-finger pinch zooms the timeline; one finger is left to scrolling.
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     do {
@@ -106,17 +135,15 @@ fun Timeline(
     ) {
         val half = maxWidth / 2
         val total = project.durationMs
-        val totalDp = (total / 1000f * dpPerSecond)
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-        ) {
+        val totalDp = total / 1000f * dpPerSecond
+        val playheadDp = positionMs / 1000f * dpPerSecond
+        val laneWidth = half * 2 + totalDp.dp + 60.dp
+        fun dpOf(ms: Long): Dp = (ms / 1000f * dpPerSecond).dp
+
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             Column(
-                Modifier
-                    .horizontalScroll(scroll)
-                    .padding(vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+                Modifier.horizontalScroll(scroll).padding(vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 // Ruler
                 Row(Modifier.height(14.dp)) {
@@ -136,7 +163,31 @@ fun Timeline(
                     Spacer(Modifier.width(half))
                 }
 
-                // Video track
+                // Overlay tracks (above the video, like CapCut)
+                val ovRows = packRows(project.overlays, { it.startMs }, { if (it.endMs < 0) total else it.endMs })
+                ovRows.forEach { row ->
+                    Box(Modifier.height(30.dp).width(laneWidth)) {
+                        row.forEach { o ->
+                            val end = if (o.endMs < 0) total else o.endMs
+                            LayerBlock(
+                                startDp = half + dpOf(o.startMs),
+                                widthDp = dpOf(end - o.startMs),
+                                pxPerMs = pxPerMs,
+                                color = Color(0xFFE0A030),
+                                label = (if (o.type == ClipType.VIDEO) "🎞 " else "🖼 ") +
+                                    (if (o.chroma) "Green screen" else if (o.removeBg) "Cut-out" else "Overlay"),
+                                selected = o.id == selectedOverlayId,
+                                thumbUri = o.uri,
+                                thumbType = o.type,
+                                onTap = { vm.selectOverlay(o.id) },
+                                onMove = { ds, de -> vm.moveOverlayOnTimeline(o.id, ds, de) },
+                                onEnd = { vm.commit() },
+                            )
+                        }
+                    }
+                }
+
+                // Main video track
                 Row(Modifier.height(58.dp), verticalAlignment = Alignment.CenterVertically) {
                     Spacer(Modifier.width(half))
                     project.clips.forEachIndexed { i, c ->
@@ -169,72 +220,62 @@ fun Timeline(
                             .fillMaxHeight()
                             .clip(RoundedCornerShape(8.dp))
                             .background(Color.White)
-                            .clickable(onClick = onAddMedia),
+                            .clickable(onClick = actions.addMedia),
                         contentAlignment = Alignment.Center,
                     ) { Text("+", color = Color.Black, fontSize = 26.sp, fontWeight = FontWeight.Bold) }
                     Spacer(Modifier.width(half))
                 }
 
-                // Text / overlay indicator track
-                if (project.clips.any { it.texts.isNotEmpty() || it.overlays.isNotEmpty() }) {
-                    Row(Modifier.height(18.dp)) {
-                        Spacer(Modifier.width(half))
-                        project.clips.forEach { c ->
-                            Box(
-                                Modifier
-                                    .width((c.durationMs / 1000f * dpPerSecond).dp)
-                                    .fillMaxHeight()
-                                    .padding(horizontal = 1.dp)
-                            ) {
-                                if (c.texts.isNotEmpty() || c.overlays.isNotEmpty()) {
-                                    val label = buildString {
-                                        if (c.overlays.isNotEmpty()) append("🖼${c.overlays.size} ")
-                                        if (c.texts.isNotEmpty()) append("T " + c.texts.joinToString(" · ") { it.text })
-                                    }
-                                    Box(
-                                        Modifier
-                                            .fillMaxSize()
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(Color(0xFFB98BFF))
-                                            .clickable { vm.select(c.id) }
-                                            .padding(horizontal = 4.dp),
-                                        contentAlignment = Alignment.CenterStart,
-                                    ) {
-                                        Text(label, fontSize = 10.sp, color = Color.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
+                // Text / sticker / caption tracks
+                val textRows = packRows(project.texts, { it.startMs }, { if (it.endMs < 0) total else it.endMs })
+                textRows.forEach { row ->
+                    Box(Modifier.height(26.dp).width(laneWidth)) {
+                        row.forEach { t ->
+                            val end = if (t.endMs < 0) total else t.endMs
+                            val color = when (t.kind) {
+                                "sticker" -> Color(0xFFFF8FB8)
+                                "caption" -> Color(0xFF7FD3FF)
+                                else -> Color(0xFFB98BFF)
                             }
+                            LayerBlock(
+                                startDp = half + dpOf(t.startMs),
+                                widthDp = dpOf(end - t.startMs),
+                                pxPerMs = pxPerMs,
+                                color = color,
+                                label = (if (t.kind == "text") "T " else "") + t.text,
+                                selected = t.id == selectedTextId,
+                                onTap = { vm.selectText(t.id) },
+                                onMove = { ds, de -> vm.moveTextOnTimeline(t.id, ds, de) },
+                                onEnd = { vm.commit() },
+                            )
                         }
-                        Spacer(Modifier.width(half))
                     }
                 }
 
                 // Audio tracks
                 project.audio.forEach { t ->
-                    AudioLane(
-                        vm = vm,
-                        track = t,
-                        projectMs = total,
-                        dpPerSecond = dpPerSecond,
-                        pxPerMs = pxPerMs,
-                        half = half.value,
-                        selected = t.id == selectedAudioId,
-                    )
+                    val end = t.endOnTimeline(total)
+                    Box(Modifier.height(28.dp).width(laneWidth)) {
+                        LayerBlock(
+                            startDp = half + dpOf(t.startAtMs),
+                            widthDp = dpOf((end - t.startAtMs).coerceAtLeast(300)),
+                            pxPerMs = pxPerMs,
+                            color = audioColor(t),
+                            label = audioIcon(t) + " " + t.name + if (t.loop) "  ⟲" else "",
+                            selected = t.id == selectedAudioId,
+                            onTap = { vm.selectAudio(t.id) },
+                            onMove = { ds, de -> moveAudio(vm, t, ds, de, total) },
+                            onEnd = { vm.commit() },
+                        ) { BeatMarkers(t, end - t.startAtMs, dpPerSecond) }
+                    }
                 }
-                Row(Modifier.height(26.dp)) {
-                    Spacer(Modifier.width(half))
-                    Box(
-                        Modifier
-                            .width(130.dp)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xFF222226))
-                            .clickable(onClick = onAddAudio)
-                            .padding(horizontal = 8.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) { Text("♪  + Add audio", fontSize = 11.sp, color = Color.White, maxLines = 1) }
-                    Spacer(Modifier.width((totalDp - 130f).coerceAtLeast(0f).dp + half))
-                }
+
+                // Add rows: the "+" button sits under the playhead so new layers start right there.
+                val at = half + playheadDp.dp
+                AddRow(at, laneWidth, "🖼  Overlay", Color(0xFF3A2E14), actions.addOverlay)
+                AddRow(at, laneWidth, "T  Text", Color(0xFF2B2140)) { vm.addText() }
+                AddRow(at, laneWidth, "😀  Sticker", Color(0xFF3A1E2A)) { vm.openPanel(Panel.STICKERS) }
+                AddRow(at, laneWidth, "♪  Audio", Color(0xFF14302A)) { vm.openPanel(Panel.AUDIO) }
             }
         }
 
@@ -249,87 +290,145 @@ fun Timeline(
     }
 }
 
+private fun moveAudio(vm: EditorViewModel, t: AudioTrack, ds: Long, de: Long, total: Long) {
+    vm.updateAudio(t.id, record = false) { a ->
+        if (ds == de) {
+            a.copy(startAtMs = (a.startAtMs + ds).coerceIn(0L, (total - 100).coerceAtLeast(0L)))
+        } else if (ds != 0L) {
+            // Left edge: trim the start of the sound and keep the rest in place.
+            val d = ds.coerceIn(-a.trimStartMs, maxOf(-a.trimStartMs, a.lengthMs - 200)).coerceAtLeast(-a.startAtMs)
+            a.copy(trimStartMs = a.trimStartMs + d, startAtMs = a.startAtMs + d)
+        } else {
+            // Right edge: trim the end (turns looping off).
+            val visible = a.endOnTimeline(total) - a.startAtMs
+            val newLen = (visible + de).coerceIn(200L, (a.sourceDurationMs - a.trimStartMs).coerceAtLeast(200L))
+            a.copy(loop = false, trimEndMs = a.trimStartMs + newLen)
+        }
+    }
+}
+
+private fun audioColor(t: AudioTrack) = when (t.kind) {
+    "voice" -> Color(0xFF8A4FFF)
+    "sfx" -> Color(0xFFDB7B1F)
+    "extracted" -> Color(0xFF2F7DD1)
+    else -> Color(0xFF1F9F80)
+}
+
+private fun audioIcon(t: AudioTrack) = when (t.kind) {
+    "voice" -> "🎙"
+    "sfx" -> "🔊"
+    "extracted" -> "🎞"
+    else -> "♪"
+}
+
 @Composable
-private fun AudioLane(
-    vm: EditorViewModel,
-    track: AudioTrack,
-    projectMs: Long,
-    dpPerSecond: Float,
-    pxPerMs: Float,
-    half: Float,
-    selected: Boolean,
-) {
-    val end = track.endOnTimeline(projectMs)
-    val visibleMs = (end - track.startAtMs).coerceAtLeast(300)
-    val color = when (track.kind) {
-        "voice" -> Color(0xFF8A4FFF)
-        "sfx" -> Color(0xFFDB7B1F)
-        "extracted" -> Color(0xFF2F7DD1)
-        else -> Color(0xFF1F6F5C)
+private fun BeatMarkers(track: AudioTrack, visibleMs: Long, dpPerSecond: Float) {
+    if (track.beats.isEmpty()) return
+    Box(Modifier.fillMaxSize()) {
+        var loop = 0L
+        while (loop < visibleMs) {
+            for (b in track.beats) {
+                if (b < track.trimStartMs || b >= track.trimEndMs) continue
+                val at = loop + (b - track.trimStartMs)
+                if (at >= visibleMs) break
+                Box(
+                    Modifier
+                        .offset(x = (at / 1000f * dpPerSecond).dp - 2.dp, y = 22.dp)
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFFFE600))
+                )
+            }
+            if (!track.loop) break
+            loop += track.lengthMs
+        }
     }
-    val icon = when (track.kind) {
-        "voice" -> "🎙"
-        "sfx" -> "🔊"
-        "extracted" -> "🎞"
-        else -> "♪"
-    }
-    val currentTrack = rememberUpdatedState(track)
-    Row(Modifier.height(26.dp)) {
-        Spacer(Modifier.width((half + track.startAtMs / 1000f * dpPerSecond).dp))
+}
+
+@Composable
+private fun AddRow(atDp: Dp, totalWidth: Dp, label: String, color: Color, onClick: () -> Unit) {
+    Box(Modifier.height(24.dp).width(totalWidth)) {
         Box(
             Modifier
-                .width((visibleMs / 1000f * dpPerSecond).dp)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(6.dp))
+                .offset(x = atDp + 4.dp)
+                .height(24.dp)
+                .clip(RoundedCornerShape(12.dp))
                 .background(color)
-                .then(if (selected) Modifier.border(2.dp, Color.White, RoundedCornerShape(6.dp)) else Modifier)
-                .clickable { vm.selectAudio(track.id) }
-                .pointerInput(track.id, pxPerMs) {
-                    var acc = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = { acc = 0f; vm.pause() },
-                        onDragEnd = { vm.commit() },
-                        onDragCancel = { vm.commit() },
-                    ) { change, dx ->
-                        change.consume()
-                        acc += dx
-                        val deltaMs = (acc / pxPerMs).toLong()
-                        if (deltaMs != 0L) {
-                            acc -= deltaMs * pxPerMs
-                            val t = currentTrack.value
-                            vm.updateAudio(t.id, record = false) {
-                                it.copy(startAtMs = (it.startAtMs + deltaMs).coerceIn(0L, (projectMs - 100).coerceAtLeast(0L)))
-                            }
-                        }
-                    }
-                }
-                .padding(horizontal = 6.dp),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            // Beat markers
-            if (track.beats.isNotEmpty()) {
-                val maxMs = visibleMs
-                var loop = 0L
-                Box(Modifier.fillMaxSize()) {
-                    while (loop < maxMs) {
-                        for (b in track.beats) {
-                            if (b < track.trimStartMs || b >= track.trimEndMs) continue
-                            val at = loop + (b - track.trimStartMs)
-                            if (at >= maxMs) break
-                            Box(
-                                Modifier
-                                    .offset(x = (at / 1000f * dpPerSecond).dp - 2.dp, y = 18.dp)
-                                    .size(4.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFFFFE600))
-                            )
-                        }
-                        if (!track.loop) break
-                        loop += track.lengthMs
-                    }
+                .clickable(onClick = onClick)
+                .padding(horizontal = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text("+ $label", fontSize = 11.sp, color = Color.White, maxLines = 1) }
+    }
+}
+
+/**
+ * A movable, resizable block on a free track. [onMove] gets (deltaStartMs, deltaEndMs): equal values move
+ * the whole block, otherwise one edge is being dragged.
+ */
+@Composable
+private fun LayerBlock(
+    startDp: Dp,
+    widthDp: Dp,
+    pxPerMs: Float,
+    color: Color,
+    label: String,
+    selected: Boolean,
+    onTap: () -> Unit,
+    onMove: (Long, Long) -> Unit,
+    onEnd: () -> Unit,
+    thumbUri: String? = null,
+    thumbType: ClipType = ClipType.IMAGE,
+    extra: @Composable () -> Unit = {},
+) {
+    val move = rememberUpdatedState(onMove)
+    val end = rememberUpdatedState(onEnd)
+    val tap = rememberUpdatedState(onTap)
+    val ppm = rememberUpdatedState(pxPerMs)
+    fun dragModifier(kind: Int): Modifier = Modifier.pointerInput(kind) {
+        var acc = 0f
+        detectHorizontalDragGestures(
+            onDragStart = { acc = 0f; tap.value() },
+            onDragEnd = { end.value() },
+            onDragCancel = { end.value() },
+        ) { change, dx ->
+            change.consume()
+            acc += dx
+            val d = (acc / ppm.value).toLong()
+            if (abs(d) >= 10) {
+                acc -= d * ppm.value
+                when (kind) {
+                    0 -> move.value(d, d)
+                    1 -> move.value(d, 0L)
+                    else -> move.value(0L, d)
                 }
             }
-            Text("$icon ${track.name}", fontSize = 11.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+    Box(
+        Modifier
+            .offset(x = startDp)
+            .width(widthDp.coerceAtLeast(16.dp))
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(6.dp))
+            .background(color)
+            .then(if (selected) Modifier.border(2.dp, Color.White, RoundedCornerShape(6.dp)) else Modifier)
+            .clickable { tap.value() }
+            .then(dragModifier(0)),
+    ) {
+        extra()
+        Row(
+            Modifier.fillMaxSize().padding(horizontal = if (selected) 12.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (thumbUri != null) {
+                ClipThumb(thumbUri, thumbType, 0, Modifier.size(22.dp).clip(RoundedCornerShape(3.dp)), maxSize = 96)
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(label, fontSize = 11.sp, color = Color.Black, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+        }
+        if (selected) {
+            Box(Modifier.align(Alignment.CenterStart).width(10.dp).fillMaxHeight().background(Color.White).then(dragModifier(1)))
+            Box(Modifier.align(Alignment.CenterEnd).width(10.dp).fillMaxHeight().background(Color.White).then(dragModifier(2)))
         }
     }
 }
@@ -344,13 +443,48 @@ private fun ClipBlock(
     onClick: () -> Unit,
 ) {
     val currentClip = rememberUpdatedState(clip)
+    var dragging by remember { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val swapPx = with(density) { 48.dp.toPx() }
     Box(
         Modifier
             .width(widthDp.dp)
             .fillMaxHeight()
             .padding(horizontal = 1.dp)
+            .zIndex(if (dragging) 3f else 0f)
+            .graphicsLayer {
+                if (dragging) {
+                    scaleY = 1.08f
+                    alpha = 0.85f
+                }
+            }
             .clip(RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick),
+            .clickable(onClick = onClick)
+            .pointerInput(clip.id) {
+                // Long-press and drag sideways to reorder clips.
+                var acc = 0f
+                detectDragGesturesAfterLongPress(
+                    onDragStart = {
+                        acc = 0f
+                        dragging = true
+                        vm.pause()
+                        if (vm.selectedClipId.value != currentClip.value.id) vm.select(currentClip.value.id)
+                    },
+                    onDragEnd = { dragging = false },
+                    onDragCancel = { dragging = false },
+                ) { change, drag ->
+                    change.consume()
+                    acc += drag.x
+                    if (acc > swapPx) {
+                        vm.moveSelected(1)
+                        acc = 0f
+                    }
+                    if (acc < -swapPx) {
+                        vm.moveSelected(-1)
+                        acc = 0f
+                    }
+                }
+            },
     ) {
         val frames = (widthDp / 56f).toInt().coerceIn(1, 12)
         Row(Modifier.fillMaxSize()) {
@@ -370,11 +504,11 @@ private fun ClipBlock(
             }
             if (clip.muted) Badge("🔇")
             if (clip.reversed) Badge("⏪")
+            if (clip.chroma) Badge("🟩")
             if (clip.filter != "none" || clip.effect != "none") Badge("FX")
             if (clip.motion != "none" || clip.animIn != "none" || clip.animOut != "none") Badge("✦")
         }
         if (selected) {
-            // Trim handles
             TrimHandle(Modifier.align(Alignment.CenterStart), onEnd = { vm.commit() }) { dx ->
                 val c = currentClip.value
                 val dMs = (dx / pxPerMs * (if (c.type == ClipType.VIDEO) c.speed else 1f)).toLong()
@@ -413,7 +547,7 @@ private fun TrimHandle(modifier: Modifier, onEnd: () -> Unit, onDrag: (Float) ->
                 ) { change, dx ->
                     change.consume()
                     acc += dx
-                    if (kotlin.math.abs(acc) >= 2f) {
+                    if (abs(acc) >= 2f) {
                         vmDrag.value(acc)
                         acc = 0f
                     }

@@ -62,8 +62,13 @@ data class TextItem(
     val outline: Boolean = false,
     val shadow: Boolean = false,
     val anim: String = "none",
+    val kind: String = "text",
+    /** Runtime only: how much of a timeline layer has already played before / remains after this piece. */
+    val leadMs: Long = 0,
+    val tailMs: Long = 0,
 ) {
     fun toJson(): JSONObject = JSONObject()
+        .put("kind", kind)
         .put("id", id).put("text", text).put("color", color).put("size", size.toDouble())
         .put("x", x.toDouble()).put("y", y.toDouble()).put("bold", bold).put("background", background)
         .put("startMs", startMs).put("endMs", endMs).put("font", font).put("outline", outline)
@@ -85,6 +90,7 @@ data class TextItem(
             outline = o.optBoolean("outline", false),
             shadow = o.optBoolean("shadow", false),
             anim = o.optString("anim", "none"),
+            kind = o.optString("kind", "text"),
         )
     }
 }
@@ -107,6 +113,8 @@ data class OverlayItem(
     val removeBg: Boolean = false,
     val startMs: Long = 0,
     val endMs: Long = -1,
+    /** Runtime only: how much of a timeline layer has already played before this piece. */
+    val leadMs: Long = 0,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("uri", uri).put("type", type.name).put("srcW", srcW).put("srcH", srcH)
@@ -202,6 +210,11 @@ data class Clip(
     val motion: String = "none",
     val motionAmount: Float = 0.15f,
     val reversed: Boolean = false,
+    val chroma: Boolean = false,
+    val keyColor: Int = 0xFF00FF00.toInt(),
+    val keyStrength: Float = 0.18f,
+    val keySoft: Float = 0.1f,
+    val keyBg: Int = 0xFF000000.toInt(),
     val texts: List<TextItem> = emptyList(),
     val overlays: List<OverlayItem> = emptyList(),
 ) {
@@ -247,12 +260,12 @@ data class Clip(
 
     val hasVisualEffects: Boolean
         get() = filter != "none" || brightness != 0f || contrast != 0f || saturation != 0f ||
-            rotation != 0 || flipH || flipV || effect != "none"
+            rotation != 0 || flipH || flipV || effect != "none" || chroma
 
     /** Changes when the effects shown in the live preview change. */
     val effectsKey: String
         get() = if (!hasVisualEffects) "" else
-            "$filter|$brightness|$contrast|$saturation|$rotation|$flipH|$flipV|$effect|$effectAmount"
+            "$filter|$brightness|$contrast|$saturation|$rotation|$flipH|$flipV|$effect|$effectAmount|$chroma|$keyColor|$keyStrength|$keySoft|$keyBg"
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("uri", uri).put("type", type.name)
@@ -269,6 +282,8 @@ data class Clip(
         .put("animIn", animIn).put("animOut", animOut).put("animMs", animMs)
         .put("motion", motion).put("motionAmount", motionAmount.toDouble())
         .put("reversed", reversed)
+        .put("chroma", chroma).put("keyColor", keyColor).put("keyStrength", keyStrength.toDouble())
+        .put("keySoft", keySoft.toDouble()).put("keyBg", keyBg)
         .put("texts", JSONArray().apply { texts.forEach { put(it.toJson()) } })
         .put("overlays", JSONArray().apply { overlays.forEach { put(it.toJson()) } })
 
@@ -309,6 +324,11 @@ data class Clip(
                 motion = o.optString("motion", "none"),
                 motionAmount = o.f("motionAmount", 0.15f),
                 reversed = o.optBoolean("reversed", false),
+                chroma = o.optBoolean("chroma", false),
+                keyColor = o.optInt("keyColor", 0xFF00FF00.toInt()),
+                keyStrength = o.f("keyStrength", 0.18f),
+                keySoft = o.f("keySoft", 0.1f),
+                keyBg = o.optInt("keyBg", 0xFF000000.toInt()),
                 texts = (0 until textsArr.length()).map { TextItem.fromJson(textsArr.getJSONObject(it)) },
                 overlays = (0 until ovArr.length()).map { OverlayItem.fromJson(ovArr.getJSONObject(it)) },
             )
@@ -381,8 +401,64 @@ data class Project(
     val blur: Float = 0.5f,
     val clips: List<Clip> = emptyList(),
     val audio: List<AudioTrack> = emptyList(),
+    /** Free text / sticker / caption layers on the timeline (times are absolute). */
+    val texts: List<TextItem> = emptyList(),
+    /** Free picture-in-picture layers on the timeline (times are absolute). */
+    val overlays: List<OverlayItem> = emptyList(),
 ) {
     val durationMs: Long get() = clips.sumOf { it.durationMs }
+
+    /** Moves any layers still attached to clips onto the timeline as free layers. */
+    fun liftLayers(): Project {
+        if (clips.none { it.texts.isNotEmpty() || it.overlays.isNotEmpty() }) return this
+        val t = ArrayList(texts)
+        val o = ArrayList(overlays)
+        var start = 0L
+        val newClips = clips.map { c ->
+            val d = c.durationMs
+            c.texts.forEach { x ->
+                val end = if (x.endMs < 0) d else minOf(x.endMs, d)
+                t.add(x.copy(startMs = start + x.startMs.coerceAtLeast(0), endMs = start + end))
+            }
+            c.overlays.forEach { x ->
+                val end = if (x.endMs < 0) d else minOf(x.endMs, d)
+                o.add(x.copy(startMs = start + x.startMs.coerceAtLeast(0), endMs = start + end))
+            }
+            start += d
+            c.copy(texts = emptyList(), overlays = emptyList())
+        }
+        return copy(clips = newClips, texts = t, overlays = o)
+    }
+
+    /** Splits free layers into per-clip pieces (clip-relative times) for rendering. */
+    fun withLayersInClips(): Project {
+        if (texts.isEmpty() && overlays.isEmpty()) return this
+        var start = 0L
+        val newClips = clips.map { c ->
+            val s0 = start
+            val e0 = start + c.durationMs
+            start = e0
+            val tp = texts.mapNotNull { x ->
+                val end = if (x.endMs < 0) Long.MAX_VALUE else x.endMs
+                if (end <= s0 || x.startMs >= e0) null else x.copy(
+                    startMs = maxOf(x.startMs, s0) - s0,
+                    endMs = minOf(end, e0) - s0,
+                    leadMs = maxOf(0L, s0 - x.startMs),
+                    tailMs = if (end == Long.MAX_VALUE) 0 else maxOf(0L, end - e0),
+                )
+            }
+            val op = overlays.mapNotNull { x ->
+                val end = if (x.endMs < 0) Long.MAX_VALUE else x.endMs
+                if (end <= s0 || x.startMs >= e0) null else x.copy(
+                    startMs = maxOf(x.startMs, s0) - s0,
+                    endMs = minOf(end, e0) - s0,
+                    leadMs = maxOf(0L, s0 - x.startMs),
+                )
+            }
+            c.copy(texts = c.texts + tp, overlays = c.overlays + op)
+        }
+        return copy(clips = newClips, texts = emptyList(), overlays = emptyList())
+    }
 
     fun clipStartMs(index: Int): Long {
         var t = 0L
@@ -404,11 +480,13 @@ data class Project(
     }
 
     fun toJson(): JSONObject = JSONObject()
-        .put("version", 2)
+        .put("version", 3)
         .put("id", id).put("name", name).put("createdAt", createdAt).put("updatedAt", updatedAt)
         .put("aspect", aspect.name).put("background", background).put("blur", blur.toDouble())
         .put("clips", JSONArray().apply { clips.forEach { put(it.toJson()) } })
         .put("audio", JSONArray().apply { audio.forEach { put(it.toJson()) } })
+        .put("texts", JSONArray().apply { texts.forEach { put(it.toJson()) } })
+        .put("overlays", JSONArray().apply { overlays.forEach { put(it.toJson()) } })
 
     companion object {
         fun fromJson(o: JSONObject): Project {
@@ -439,7 +517,9 @@ data class Project(
                 blur = o.f("blur", 0.5f),
                 clips = (0 until arr.length()).map { Clip.fromJson(arr.getJSONObject(it)) },
                 audio = audio,
-            )
+                texts = o.optJSONArray("texts")?.let { a -> (0 until a.length()).map { TextItem.fromJson(a.getJSONObject(it)) } } ?: emptyList(),
+                overlays = o.optJSONArray("overlays")?.let { a -> (0 until a.length()).map { OverlayItem.fromJson(a.getJSONObject(it)) } } ?: emptyList(),
+            ).liftLayers()
         }
     }
 }

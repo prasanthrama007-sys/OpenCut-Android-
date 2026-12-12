@@ -109,7 +109,11 @@ object VideoEffects {
     fun shaderEffects(clip: Clip): List<Effect> =
         if (clip.effect == "none") emptyList() else listOf(FxEffect(clip.effect, clip.effectAmount.coerceIn(0.05f, 1f)))
 
-    fun previewEffects(clip: Clip): List<Effect> = colorEffects(clip) + transformEffects(clip) + shaderEffects(clip)
+    fun chromaEffects(clip: Clip): List<Effect> =
+        if (!clip.chroma) emptyList() else listOf(ChromaKeyEffect(clip.keyColor, clip.keyStrength, clip.keySoft, clip.keyBg))
+
+    fun previewEffects(clip: Clip): List<Effect> =
+        chromaEffects(clip) + colorEffects(clip) + transformEffects(clip) + shaderEffects(clip)
 
     val fonts = listOf(
         "default" to "Sans",

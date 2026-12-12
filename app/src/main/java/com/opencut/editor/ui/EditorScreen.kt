@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -117,6 +118,8 @@ fun EditorScreen(vm: EditorViewModel, onBack: () -> Unit) {
     val playing by vm.playing.collectAsState()
     val selectedId by vm.selectedClipId.collectAsState()
     val selectedAudioId by vm.selectedAudioId.collectAsState()
+    val selectedTextId by vm.editingTextId.collectAsState()
+    val selectedOverlayId by vm.editingOverlayId.collectAsState()
     val panel by vm.panel.collectAsState()
     val canUndo by vm.canUndo.collectAsState()
     val canRedo by vm.canRedo.collectAsState()
@@ -141,6 +144,8 @@ fun EditorScreen(vm: EditorViewModel, onBack: () -> Unit) {
             panel != null -> vm.closePanel()
             selectedId != null -> vm.select(null)
             selectedAudioId != null -> vm.selectAudio(null)
+            selectedTextId != null -> vm.selectText(null)
+            selectedOverlayId != null -> vm.selectOverlay(null)
             else -> onBack()
         }
     }
@@ -158,6 +163,7 @@ fun EditorScreen(vm: EditorViewModel, onBack: () -> Unit) {
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) vm.startRecording() else vm.toast("Microphone permission is needed for voiceovers")
     }
+    var picker by remember { mutableStateOf<ColorPickRequest?>(null) }
     val actions = PanelActions(
         addMedia = { mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
         addAudio = { kind ->
@@ -166,6 +172,7 @@ fun EditorScreen(vm: EditorViewModel, onBack: () -> Unit) {
         },
         addOverlay = { overlayPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
         record = { micPermission.launch(Manifest.permission.RECORD_AUDIO) },
+        pickColor = { uri, type, timeMs, onPicked -> vm.pause(); picker = ColorPickRequest(uri, type, timeMs, onPicked) },
     )
 
     Box(Modifier.fillMaxSize().background(Color(0xFF0E0E10))) {
@@ -212,19 +219,19 @@ fun EditorScreen(vm: EditorViewModel, onBack: () -> Unit) {
                 }
             }
 
-            val lanes = p.audio.size + (if (p.clips.any { it.texts.isNotEmpty() || it.overlays.isNotEmpty() }) 1 else 0)
             Timeline(
                 vm = vm,
                 project = p,
                 positionMs = position,
                 selectedId = selectedId,
                 selectedAudioId = selectedAudioId,
+                selectedTextId = selectedTextId,
+                selectedOverlayId = selectedOverlayId,
                 dpPerSecond = dpPerSecond,
                 onZoom = { z -> dpPerSecond = (dpPerSecond * z).coerceIn(4f, 400f) },
                 onSeek = { ms -> vm.pause(); vm.seekGlobal(ms) },
-                onAddMedia = actions.addMedia,
-                onAddAudio = { vm.openPanel(Panel.AUDIO) },
-                modifier = Modifier.height((130 + 31 * lanes.coerceAtMost(3)).dp),
+                actions = actions,
+                modifier = Modifier.height(if (panel == null) 250.dp else 170.dp),
             )
 
             panel?.let { PanelHost(vm, it, p, selected, actions) }
@@ -255,6 +262,72 @@ fun EditorScreen(vm: EditorViewModel, onBack: () -> Unit) {
     }
 
     if (showExport) ExportDialog(vm, p, exportState)
+
+    picker?.let { req ->
+        ColorPickerDialog(req, onDismiss = { picker = null }) { c ->
+            req.onPicked(c)
+            picker = null
+        }
+    }
+}
+
+class ColorPickRequest(val uri: String, val type: ClipType, val timeMs: Long, val onPicked: (Int) -> Unit)
+
+/** Shows a frame; tapping it picks that pixel's colour (for chroma key). */
+@Composable
+private fun ColorPickerDialog(req: ColorPickRequest, onDismiss: () -> Unit, onPick: (Int) -> Unit) {
+    val context = LocalContext.current
+    val bmp by produceState<Bitmap?>(null, req.uri, req.timeMs) {
+        value = Thumbnails.load(context, req.uri, req.type, req.timeMs, 720)
+    }
+    var picked by remember { mutableStateOf<Int?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Tap the colour to remove") },
+        text = {
+            Column {
+                val b = bmp
+                if (b == null) {
+                    Box(Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Accent) }
+                } else {
+                    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+                    Image(
+                        bitmap = b.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(b.width.toFloat() / b.height.coerceAtLeast(1))
+                            .onSizeChanged { boxSize = it }
+                            .pointerInput(b) {
+                                detectTapGestures { pos ->
+                                    if (boxSize.width > 0 && boxSize.height > 0) {
+                                        val x = (pos.x / boxSize.width * b.width).toInt().coerceIn(0, b.width - 1)
+                                        val y = (pos.y / boxSize.height * b.height).toInt().coerceIn(0, b.height - 1)
+                                        // Average a small area to avoid noise.
+                                        var r = 0; var g = 0; var bl = 0; var n = 0
+                                        for (dy in -2..2) for (dx in -2..2) {
+                                            val px = b.getPixel((x + dx).coerceIn(0, b.width - 1), (y + dy).coerceIn(0, b.height - 1))
+                                            r += (px shr 16) and 0xFF; g += (px shr 8) and 0xFF; bl += px and 0xFF; n++
+                                        }
+                                        picked = (0xFF shl 24) or ((r / n) shl 16) or ((g / n) shl 8) or (bl / n)
+                                    }
+                                }
+                            },
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Picked: ", fontSize = 13.sp)
+                    Box(Modifier.size(28.dp).clip(RoundedCornerShape(6.dp)).background(Color(picked ?: 0xFF00FF00.toInt())).border(1.dp, Color.Gray, RoundedCornerShape(6.dp)))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { picked?.let(onPick) }, enabled = picked != null) { Text("Use colour") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable
@@ -329,17 +402,16 @@ private fun PreviewArea(vm: EditorViewModel, p: Project, positionMs: Long, modif
                 )
             }
 
-            if (current != null) {
-                current.overlays.forEach { o ->
-                    if (Anim.windowVisible(o.startMs, o.endMs, localMs, current.durationMs)) {
-                        DraggableOverlay(vm, current.id, o, localMs, wPx, hPx, highlighted = selectedId == current.id && editingOverlayId == o.id)
-                    }
+            val total = p.durationMs
+            p.overlays.forEach { o ->
+                if (Anim.windowVisible(o.startMs, o.endMs, positionMs, total)) {
+                    DraggableOverlay(vm, o, positionMs, wPx, hPx, highlighted = editingOverlayId == o.id)
                 }
-                current.texts.forEach { t ->
-                    val f = Anim.textAt(t, localMs, current.durationMs)
-                    if (f != null) {
-                        DraggableText(vm, current.id, t, f.text, f.alpha, f.scale, f.dy, wPx, hPx, highlighted = selectedId == current.id && editingTextId == t.id)
-                    }
+            }
+            p.texts.forEach { t ->
+                val f = Anim.textAt(t, positionMs, total)
+                if (f != null) {
+                    DraggableText(vm, t, f.text, f.alpha, f.scale, f.dy, wPx, hPx, highlighted = editingTextId == t.id)
                 }
             }
 
@@ -360,7 +432,6 @@ private fun PreviewArea(vm: EditorViewModel, p: Project, positionMs: Long, modif
 @Composable
 private fun DraggableText(
     vm: EditorViewModel,
-    clipId: String,
     t: TextItem,
     text: String,
     alpha: Float,
@@ -400,18 +471,17 @@ private fun DraggableText(
             .graphicsLayer { this.alpha = alpha; scaleX = scale; scaleY = scale }
             .then(if (t.background) Modifier.background(Color(0x99000000)) else Modifier)
             .then(if (highlighted) Modifier.border(1.dp, Accent) else Modifier)
-            .pointerInput(t.id, clipId, wPx, hPx) {
+            .pointerInput(t.id, wPx, hPx) {
                 detectDragGestures(
                     onDragStart = {
                         vm.pause()
-                        if (vm.selectedClipId.value != clipId) vm.select(clipId)
-                        vm.startEditingText(t.id)
+                        if (vm.editingTextId.value != t.id) vm.selectText(t.id)
                     },
                     onDragEnd = { vm.commit() },
                     onDragCancel = { vm.commit() },
                 ) { change, drag ->
                     change.consume()
-                    vm.updateText(clipId, t.id, record = false) {
+                    vm.updateText(t.id, record = false) {
                         it.copy(
                             x = (it.x + drag.x / wPx * 2f).coerceIn(-1f, 1f),
                             y = (it.y - drag.y / hPx * 2f).coerceIn(-1f, 1f),
@@ -425,7 +495,6 @@ private fun DraggableText(
 @Composable
 private fun DraggableOverlay(
     vm: EditorViewModel,
-    clipId: String,
     o: OverlayItem,
     localMs: Long,
     wPx: Float,
@@ -467,18 +536,17 @@ private fun DraggableOverlay(
             .size(wDp, wDp / aspect)
             .graphicsLayer { alpha = o.opacity }
             .then(if (highlighted) Modifier.border(1.dp, Accent) else Modifier)
-            .pointerInput(o.id, clipId, wPx, hPx) {
+            .pointerInput(o.id, wPx, hPx) {
                 detectDragGestures(
                     onDragStart = {
                         vm.pause()
-                        if (vm.selectedClipId.value != clipId) vm.select(clipId)
-                        vm.startEditingOverlay(o.id)
+                        if (vm.editingOverlayId.value != o.id) vm.selectOverlay(o.id)
                     },
                     onDragEnd = { vm.commit() },
                     onDragCancel = { vm.commit() },
                 ) { change, drag ->
                     change.consume()
-                    vm.updateOverlay(clipId, o.id, record = false) {
+                    vm.updateOverlay(o.id, record = false) {
                         it.copy(
                             x = (it.x + drag.x / wPx * 2f).coerceIn(-1f, 1f),
                             y = (it.y - drag.y / hPx * 2f).coerceIn(-1f, 1f),
@@ -499,9 +567,9 @@ private fun DraggableOverlay(
 @Composable
 private fun ExportDialog(vm: EditorViewModel, p: Project, state: ExportState) {
     val context = LocalContext.current
-    var shortSide by remember { mutableIntStateOf(1080) }
+    var shortSide by remember { mutableIntStateOf(vm.settings.exportResolution) }
     var fps by remember { mutableIntStateOf(0) }
-    var quality by remember { mutableIntStateOf(1) }
+    var quality by remember { mutableIntStateOf(vm.settings.exportQuality) }
     var format by remember { mutableStateOf(ExportFormat.VIDEO) }
     val chipColors = FilterChipDefaults.filterChipColors(selectedContainerColor = Accent, selectedLabelColor = Color.Black)
     AlertDialog(

@@ -237,6 +237,7 @@ class VideoExporter(private val context: Context) {
                 audio.add(GainProcessor(GainProcessor.envelope(clip.volume, clip.fadeInMs, clip.fadeOutMs, dur), offset))
             }
             if (!audioOnly) {
+                video.addAll(VideoEffects.chromaEffects(clip))
                 video.addAll(VideoEffects.colorEffects(clip))
                 video.addAll(VideoEffects.transformEffects(clip))
                 video.addAll(canvasEffects(project, clip, w, h))
@@ -303,7 +304,8 @@ class VideoExporter(private val context: Context) {
         return EditedMediaItemSequence(items, false)
     }
 
-    private fun buildComposition(project: Project, w: Int, h: Int, options: ExportOptions, audioOnly: Boolean): Composition {
+    private fun buildComposition(source: Project, w: Int, h: Int, options: ExportOptions, audioOnly: Boolean): Composition {
+        val project = source.withLayersInClips()
         val items = ArrayList<EditedMediaItem>()
         for (i in project.clips.indices) items.addAll(clipItems(project, i, w, h, options, audioOnly))
         val sequences = ArrayList<EditedMediaItemSequence>()

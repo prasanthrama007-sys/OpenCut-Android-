@@ -179,25 +179,64 @@ vec4 tex(vec2 uv) { return texture2D(uTexSampler, clamp(uv, 0.0, 1.0)); }
 
     fun fragment(kind: String): String =
         HEADER + "void main() {\n  vec2 uv = vTexSamplingCoord;\n" + body(kind) + FOOTER
+
+    /** Chroma key: pixels close to uKey (in CbCr space) are replaced by uBg, with soft edges and spill removal. */
+    fun chromaFragment(): String = HEADER + """
+uniform vec3 uKey;
+uniform vec3 uBg;
+uniform float uSoft;
+void main() {
+  vec2 uv = vTexSamplingCoord;
+  vec4 c = tex(uv);
+  vec2 kc = vec2(-0.1687 * uKey.r - 0.3313 * uKey.g + 0.5 * uKey.b, 0.5 * uKey.r - 0.4187 * uKey.g - 0.0813 * uKey.b);
+  vec2 pc = vec2(-0.1687 * c.r - 0.3313 * c.g + 0.5 * c.b, 0.5 * c.r - 0.4187 * c.g - 0.0813 * c.b);
+  float d = distance(pc, kc);
+  float a = smoothstep(uAmount, uAmount + uSoft, d);
+  float y = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+  vec3 fg = mix(vec3(y), c.rgb, smoothstep(uAmount, uAmount + uSoft * 3.0 + 0.01, d));
+  c = vec4(mix(uBg, fg, a), 1.0);
+""" + FOOTER
+}
+
+/** GPU chroma key for main-track clips. */
+class ChromaKeyEffect(
+    private val key: Int,
+    private val strength: Float,
+    private val softness: Float,
+    private val background: Int,
+) : GlEffect {
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
+        fun rgb(c: Int) = floatArrayOf(((c shr 16) and 0xFF) / 255f, ((c shr 8) and 0xFF) / 255f, (c and 0xFF) / 255f)
+        return FxShaderProgram(
+            ShaderFx.chromaFragment(),
+            strength.coerceIn(0.01f, 0.6f),
+            useHdr,
+            mapOf("uKey" to rgb(key), "uBg" to rgb(background), "uSoft" to floatArrayOf(softness.coerceIn(0.005f, 0.5f))),
+        )
+    }
 }
 
 /** Media3 effect wrapper for a [ShaderFx] shader. */
 class FxEffect(private val kind: String, private val amount: Float) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
-        FxShaderProgram(kind, amount, useHdr)
+        FxShaderProgram(ShaderFx.fragment(kind), amount, useHdr, emptyMap())
 }
 
-private class FxShaderProgram(kind: String, private val amount: Float, useHdr: Boolean) :
-    BaseGlShaderProgram(useHdr, 1) {
+private class FxShaderProgram(
+    fragment: String,
+    private val amount: Float,
+    useHdr: Boolean,
+    private val extras: Map<String, FloatArray>,
+) : BaseGlShaderProgram(useHdr, 1) {
 
-    private val program: GlProgram = createProgram(kind)
+    private val program: GlProgram = createProgram(fragment)
     private var width = 1f
     private var height = 1f
     private var base = Long.MIN_VALUE
 
-    private fun createProgram(kind: String): GlProgram {
+    private fun createProgram(fragment: String): GlProgram {
         try {
-            return GlProgram(ShaderFx.VERTEX, ShaderFx.fragment(kind))
+            return GlProgram(ShaderFx.VERTEX, fragment)
         } catch (e: GlUtil.GlException) {
             throw VideoFrameProcessingException(e)
         }
@@ -225,6 +264,9 @@ private class FxShaderProgram(kind: String, private val amount: Float, useHdr: B
             program.setFloatUniform("uTime", ((presentationTimeUs - base) / 1_000_000.0).toFloat())
             program.setFloatUniform("uAmount", amount)
             program.setFloatsUniform("uSize", floatArrayOf(width, height))
+            for ((name, v) in extras) {
+                if (v.size == 1) program.setFloatUniform(name, v[0]) else program.setFloatsUniform(name, v)
+            }
             program.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         } catch (e: GlUtil.GlException) {

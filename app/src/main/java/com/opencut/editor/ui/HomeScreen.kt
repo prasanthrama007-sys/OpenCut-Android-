@@ -28,6 +28,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.foundation.layout.width
+import com.opencut.editor.UpdateState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -63,9 +66,10 @@ import com.opencut.editor.model.Project
 
 
 @Composable
-fun HomeScreen(vm: EditorViewModel, onOpen: (String) -> Unit) {
+fun HomeScreen(vm: EditorViewModel, onOpen: (String) -> Unit, onSettings: () -> Unit) {
     val projects by vm.projects.collectAsState()
     val busy by vm.busy.collectAsState()
+    val update by vm.updateState.collectAsState()
     var renaming by remember { mutableStateOf<Project?>(null) }
     var deleting by remember { mutableStateOf<Project?>(null) }
 
@@ -86,6 +90,9 @@ fun HomeScreen(vm: EditorViewModel, onOpen: (String) -> Unit) {
                         Text("Open", fontWeight = FontWeight.Black, fontSize = 24.sp)
                         Text("Cut", fontWeight = FontWeight.Black, fontSize = 24.sp, color = Accent)
                     }
+                },
+                actions = {
+                    IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, contentDescription = "Settings") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF0E0E10)),
             )
@@ -109,6 +116,27 @@ fun HomeScreen(vm: EditorViewModel, onOpen: (String) -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
+                val available = update as? UpdateState.Available
+                if (available != null) {
+                    item(span = { GridItemSpan(2) }) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF15403C))
+                                .clickable(onClick = onSettings)
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("⬆️", fontSize = 22.sp)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Update available: ${available.release.tag}", fontWeight = FontWeight.Bold)
+                                Text("Tap to see what's new and install", fontSize = 12.sp, color = Color.LightGray)
+                            }
+                        }
+                    }
+                }
                 item(span = { GridItemSpan(2) }) { HeroCard(onClick = { newProject() }) }
                 item(span = { GridItemSpan(2) }) {
                     Text(

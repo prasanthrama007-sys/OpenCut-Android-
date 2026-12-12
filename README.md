@@ -13,6 +13,10 @@ Every push to `main` is built automatically by GitHub Actions and published as a
 
 ## ✨ Features
 
+**Settings & updates**
+- Built-in updater: Settings → Check for updates downloads and installs the newest GitHub release (optional automatic check)
+- Default export resolution / quality, default canvas, default photo and text lengths, cache cleanup
+
 **Projects & templates**
 - Multiple auto-saved projects, rename / delete, undo / redo for every edit
 - 10 one-tap templates: Cinematic, Vlog, Retro VHS, Fast montage, Travel, Birthday, Minimal, Reels hook, Noir, Dreamy
@@ -22,6 +26,9 @@ Every push to `main` is built automatically by GitHub Actions and published as a
 - Drag the white handles on a selected clip to trim
 - Film-strip thumbnails, text/overlay lane, one lane per audio track (drag to move), beat markers
 - Tap the marker between two clips to set the transition
+- Free tracks for overlays, text, stickers, captions and audio: drag a block to move it, drag its edges to change its length
+- "+ Overlay / Text / Sticker / Audio" buttons on the timeline add a layer right at the playhead
+- Long-press and drag a clip to reorder the main track
 
 **Clip editing**
 - Split · Trim · Delete · Duplicate · Reorder · Freeze frame · Reverse
@@ -48,7 +55,9 @@ Every push to `main` is built automatically by GitHub Actions and published as a
 
 **Overlays (picture in picture)**
 - Photo or video on top of a clip, size / opacity / position
-- Green-screen chroma key and on-device AI background removal (ML Kit)
+- Chroma key (green / blue screen) on overlays **and** main clips, with a tap-to-pick colour tool, strength, softness and fill colour
+- "To overlay" turns a green-screen clip into a layer over the previous clip
+- On-device AI background removal (ML Kit)
 
 **Audio**
 - Multiple tracks: music, voiceover recording, 12 built-in sound effects, any audio file

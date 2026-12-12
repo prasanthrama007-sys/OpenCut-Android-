@@ -19,6 +19,7 @@ import androidx.compose.ui.graphics.Color
 import com.opencut.editor.ui.EditorScreen
 import com.opencut.editor.ui.HomeScreen
 import com.opencut.editor.ui.OpenCutTheme
+import com.opencut.editor.ui.SettingsScreen
 
 class MainActivity : ComponentActivity() {
 
@@ -30,6 +31,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             OpenCutTheme {
                 var openId by rememberSaveable { mutableStateOf<String?>(null) }
+                var showSettings by rememberSaveable { mutableStateOf(false) }
+                LaunchedEffect(Unit) { vm.checkForUpdates(manual = false) }
                 LaunchedEffect(openId) {
                     openId?.let { vm.open(it) }
                 }
@@ -39,10 +42,10 @@ class MainActivity : ComponentActivity() {
                         .background(Color(0xFF0E0E10))
                         .safeDrawingPadding()
                 ) {
-                    if (openId == null) {
-                        HomeScreen(vm, onOpen = { openId = it })
-                    } else {
-                        EditorScreen(vm, onBack = {
+                    when {
+                        showSettings -> SettingsScreen(vm, onBack = { showSettings = false })
+                        openId == null -> HomeScreen(vm, onOpen = { openId = it }, onSettings = { showSettings = true })
+                        else -> EditorScreen(vm, onBack = {
                             vm.close()
                             openId = null
                         })

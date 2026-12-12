@@ -62,6 +62,9 @@ jobs:
           body: |
             Download **OpenCut-v1.0.${{ github.run_number }}.apk** below and open it on your Android phone (Android 10+).
             Very old or low-end 32-bit phones: use the `-older-32bit-phones.apk` file instead.
+            Already have OpenCut? Open **Settings → Check for updates** inside the app.
+
+            **What changed:** ${{ github.event.head_commit.message }}
             If Android asks, allow "Install unknown apps" for your browser or file manager.
 
       - name: Report build failure as an issue

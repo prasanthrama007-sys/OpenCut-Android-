@@ -104,6 +104,8 @@ class PanelActions(
     val addAudio: (String) -> Unit,
     val addOverlay: () -> Unit,
     val record: () -> Unit,
+    /** Opens the colour picker on a frame; the callback receives the picked ARGB colour. */
+    val pickColor: (uri: String, type: ClipType, timeMs: Long, onPicked: (Int) -> Unit) -> Unit,
 )
 
 @Composable
@@ -121,10 +123,11 @@ fun Toolbar(vm: EditorViewModel, project: Project, selected: Clip?, actions: Pan
             ToolButton("➕", "Media", onClick = actions.addMedia)
             ToolButton("📑", "Templates", enabled = has) { vm.openPanel(Panel.TEMPLATES) }
             ToolButton("🎵", "Audio") { vm.openPanel(Panel.AUDIO) }
-            ToolButton("T", "Text", enabled = has) { vm.addText(); vm.openPanel(Panel.TEXT) }
+            ToolButton("T", "Text", enabled = has) { vm.addText() }
             ToolButton("💬", "Captions", enabled = has) { vm.openPanel(Panel.CAPTIONS) }
-            ToolButton("😀", "Stickers", enabled = has) { vm.ensureSelection(); vm.openPanel(Panel.STICKERS) }
-            ToolButton("🖼", "Overlay", enabled = has) { vm.ensureSelection(); vm.openPanel(Panel.OVERLAY) }
+            ToolButton("😀", "Stickers", enabled = has) { vm.openPanel(Panel.STICKERS) }
+            ToolButton("🖼", "Overlay", enabled = has) { actions.addOverlay() }
+            ToolButton("🟩", "Chroma key", enabled = has) { vm.ensureSelection(); vm.openPanel(Panel.CHROMA) }
             ToolButton("✨", "Effects", enabled = has) { vm.ensureSelection(); vm.openPanel(Panel.EFFECTS) }
             ToolButton("🎨", "Filters", enabled = has) { vm.ensureSelection(); vm.openPanel(Panel.FILTERS) }
             ToolButton("⬛", "Canvas") { vm.openPanel(Panel.CANVAS) }
@@ -140,9 +143,11 @@ fun Toolbar(vm: EditorViewModel, project: Project, selected: Clip?, actions: Pan
             ToolButton("🎨", "Filters", highlighted = selected.filter != "none") { vm.openPanel(Panel.FILTERS) }
             ToolButton("☀️", "Adjust") { vm.openPanel(Panel.ADJUST) }
             ToolButton("✨", "Effects", highlighted = selected.effect != "none") { vm.openPanel(Panel.EFFECTS) }
-            ToolButton("T", "Text", highlighted = selected.texts.isNotEmpty()) { vm.openPanel(Panel.TEXT) }
+            ToolButton("🟩", "Chroma key", highlighted = selected.chroma) { vm.openPanel(Panel.CHROMA) }
+            ToolButton("T", "Text") { vm.addText() }
             ToolButton("😀", "Stickers") { vm.openPanel(Panel.STICKERS) }
-            ToolButton("🖼", "Overlay", highlighted = selected.overlays.isNotEmpty()) { vm.openPanel(Panel.OVERLAY) }
+            ToolButton("🖼", "Overlay") { actions.addOverlay() }
+            ToolButton("⧉🖼", "To overlay") { vm.clipToOverlay() }
             ToolButton("🔄", "Rotate") { vm.rotateSelected() }
             ToolButton("⇋", "Mirror", highlighted = selected.flipH) { vm.updateClip(selected.id) { it.copy(flipH = !it.flipH) } }
             ToolButton("⇵", "Flip", highlighted = selected.flipV) { vm.updateClip(selected.id) { it.copy(flipV = !it.flipV) } }
@@ -183,6 +188,9 @@ fun PanelHost(vm: EditorViewModel, panel: Panel, project: Project, selected: Cli
         Panel.SFX -> PanelFrame("Sound effects", close) { SfxPanel(vm) }
         Panel.CAPTIONS -> PanelFrame("Auto captions", close) { CaptionsPanel(vm, project) }
         Panel.TEMPLATES -> PanelFrame("Templates", close) { TemplatesPanel(vm) }
+        Panel.TEXT -> PanelFrame("Text", close) { TextPanel(vm, project) }
+        Panel.STICKERS -> PanelFrame("Stickers", close) { StickersPanel(vm) }
+        Panel.OVERLAY -> PanelFrame("Overlay (picture in picture)", close) { OverlayPanel(vm, project, actions) }
         else -> {
             if (selected == null) return
             val index = project.clips.indexOfFirst { it.id == selected.id }
@@ -195,9 +203,7 @@ fun PanelHost(vm: EditorViewModel, panel: Panel, project: Project, selected: Cli
                 Panel.EFFECTS -> PanelFrame("Video effects", close) { EffectsPanel(vm, selected) }
                 Panel.ANIMATION -> PanelFrame("Animation", close) { AnimationPanel(vm, selected) }
                 Panel.TRANSITION -> PanelFrame(if (index <= 0) "Transition (opening)" else "Transition into clip ${index + 1}", close) { TransitionPanel(vm, selected, index) }
-                Panel.TEXT -> PanelFrame("Text", close) { TextPanel(vm, selected) }
-                Panel.STICKERS -> PanelFrame("Stickers", close) { StickersPanel(vm) }
-                Panel.OVERLAY -> PanelFrame("Overlay (picture in picture)", close) { OverlayPanel(vm, selected, actions) }
+                Panel.CHROMA -> PanelFrame("Chroma key", close) { ChromaPanel(vm, selected, actions) }
                 else -> {}
             }
         }
@@ -462,9 +468,9 @@ private val textColors = listOf(
 ).map { it.toInt() }
 
 @Composable
-private fun TextPanel(vm: EditorViewModel, clip: Clip) {
+private fun TextPanel(vm: EditorViewModel, project: Project) {
     val editingId by vm.editingTextId.collectAsState()
-    val editing = clip.texts.firstOrNull { it.id == editingId }
+    val editing = project.texts.firstOrNull { it.id == editingId }
     Row(
         Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -474,36 +480,35 @@ private fun TextPanel(vm: EditorViewModel, clip: Clip) {
             onClick = { vm.addText() },
             colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black),
         ) { Text("+ Add text") }
-        clip.texts.forEach { t ->
+        project.texts.filter { it.kind != "caption" }.forEach { t ->
             FilterChip(
                 selected = t.id == editingId,
-                onClick = { vm.startEditingText(t.id) },
+                onClick = { vm.selectText(t.id) },
                 label = { Text(t.text.take(14), maxLines = 1) },
             )
         }
     }
     if (editing == null) {
         Text(
-            if (clip.texts.isEmpty()) "Add a text layer to this clip. Drag it on the preview to move it."
-            else "Tap a text layer above to edit it. Drag text on the preview to move it.",
+            "Text lives on its own track: drag it on the timeline to move it, drag its edges to change how long it shows, and drag it on the preview to place it.",
             fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(vertical = 8.dp),
         )
         return
     }
     OutlinedTextField(
         value = editing.text,
-        onValueChange = { v -> vm.updateText(clip.id, editing.id, record = false) { it.copy(text = v) } },
+        onValueChange = { v -> vm.updateText(editing.id, record = false) { it.copy(text = v) } },
         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { vm.commit() }),
-        label = { Text("Text") },
+        label = { Text(if (editing.kind == "sticker") "Sticker" else if (editing.kind == "caption") "Caption" else "Text") },
     )
     Text("Font", fontSize = 12.sp, color = Color.LightGray, modifier = Modifier.padding(top = 4.dp))
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         VideoEffects.fonts.forEach { (id, name) ->
             FilterChip(
                 selected = editing.font == id,
-                onClick = { vm.updateText(clip.id, editing.id) { it.copy(font = id) } },
+                onClick = { vm.updateText(editing.id) { it.copy(font = id) } },
                 label = { Text(name, fontFamily = FontFamily(VideoEffects.typeface(id))) },
                 colors = chipColors,
             )
@@ -520,41 +525,42 @@ private fun TextPanel(vm: EditorViewModel, clip: Clip) {
                     .clip(CircleShape)
                     .background(Color(c))
                     .border(if (editing.color == c) 3.dp else 1.dp, if (editing.color == c) Accent else Color.Gray, CircleShape)
-                    .clickable { vm.updateText(clip.id, editing.id) { it.copy(color = c) } },
+                    .clickable { vm.updateText(editing.id) { it.copy(color = c) } },
             )
         }
     }
     LabeledSlider("Size", editing.size, 0.02f..0.2f, "${(editing.size * 100).toInt()}",
-        onChange = { v -> vm.updateText(clip.id, editing.id, record = false) { it.copy(size = v) } }, onDone = { vm.commit() })
+        onChange = { v -> vm.updateText(editing.id, record = false) { it.copy(size = v) } }, onDone = { vm.commit() })
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(selected = editing.bold, onClick = { vm.updateText(clip.id, editing.id) { it.copy(bold = !it.bold) } }, label = { Text("Bold") }, colors = chipColors)
-        FilterChip(selected = editing.outline, onClick = { vm.updateText(clip.id, editing.id) { it.copy(outline = !it.outline, shadow = false) } }, label = { Text("Outline") }, colors = chipColors)
-        FilterChip(selected = editing.shadow, onClick = { vm.updateText(clip.id, editing.id) { it.copy(shadow = !it.shadow, outline = false) } }, label = { Text("Shadow") }, colors = chipColors)
-        FilterChip(selected = editing.background, onClick = { vm.updateText(clip.id, editing.id) { it.copy(background = !it.background) } }, label = { Text("Box") }, colors = chipColors)
+        FilterChip(selected = editing.bold, onClick = { vm.updateText(editing.id) { it.copy(bold = !it.bold) } }, label = { Text("Bold") }, colors = chipColors)
+        FilterChip(selected = editing.outline, onClick = { vm.updateText(editing.id) { it.copy(outline = !it.outline, shadow = false) } }, label = { Text("Outline") }, colors = chipColors)
+        FilterChip(selected = editing.shadow, onClick = { vm.updateText(editing.id) { it.copy(shadow = !it.shadow, outline = false) } }, label = { Text("Shadow") }, colors = chipColors)
+        FilterChip(selected = editing.background, onClick = { vm.updateText(editing.id) { it.copy(background = !it.background) } }, label = { Text("Box") }, colors = chipColors)
     }
     Text("Animation", fontSize = 12.sp, color = Color.LightGray, modifier = Modifier.padding(top = 4.dp))
-    PresetRow(Anim.textAnims, editing.anim) { id -> vm.updateText(clip.id, editing.id) { it.copy(anim = id) } }
-    val dur = clip.durationMs.toFloat().coerceAtLeast(200f)
-    val end = if (editing.endMs < 0) dur else editing.endMs.toFloat().coerceAtMost(dur)
-    Text("Shows ${formatTimePrecise(editing.startMs)} – ${formatTimePrecise(end.toLong())} of this clip", fontSize = 12.sp, color = Color.LightGray, modifier = Modifier.padding(top = 4.dp))
+    PresetRow(Anim.textAnims, editing.anim) { id -> vm.updateText(editing.id) { it.copy(anim = id) } }
+    val total = project.durationMs.toFloat().coerceAtLeast(300f)
+    val end = (if (editing.endMs < 0) total else editing.endMs.toFloat()).coerceIn(0f, total)
+    Text("On screen ${formatTimePrecise(editing.startMs)} – ${formatTimePrecise(end.toLong())}", fontSize = 12.sp, color = Color.LightGray, modifier = Modifier.padding(top = 4.dp))
     RangeSlider(
-        value = editing.startMs.toFloat().coerceIn(0f, dur)..end,
+        value = editing.startMs.toFloat().coerceIn(0f, end)..end,
         onValueChange = { r ->
-            val s = r.start.toLong()
-            val e = r.endInclusive.toLong().coerceAtLeast(s + 100)
-            vm.updateText(clip.id, editing.id, record = false) { it.copy(startMs = s, endMs = if (e >= dur.toLong() - 20) -1 else e) }
+            val a = r.start.toLong()
+            val b = r.endInclusive.toLong().coerceAtLeast(a + 200)
+            vm.updateText(editing.id, record = false) { it.copy(startMs = a, endMs = b) }
         },
         onValueChangeFinished = { vm.commit() },
-        valueRange = 0f..dur,
+        valueRange = 0f..total,
         colors = sliderColors,
     )
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-        OutlinedButton(onClick = { vm.updateText(clip.id, editing.id) { it.copy(x = 0f, y = 0f) } }) { Text("Center") }
-        OutlinedButton(onClick = { vm.updateText(clip.id, editing.id) { it.copy(x = 0f, y = -0.75f) } }) { Text("Caption") }
-        OutlinedButton(onClick = { vm.updateText(clip.id, editing.id) { it.copy(x = 0f, y = 0.75f) } }) { Text("Top") }
-        OutlinedButton(onClick = { vm.textToAllClips(clip.id, editing.id) }) { Text("All clips") }
+        OutlinedButton(onClick = { vm.updateText(editing.id) { it.copy(x = 0f, y = 0f) } }) { Text("Center") }
+        OutlinedButton(onClick = { vm.updateText(editing.id) { it.copy(x = 0f, y = -0.75f) } }) { Text("Bottom") }
+        OutlinedButton(onClick = { vm.updateText(editing.id) { it.copy(x = 0f, y = 0.75f) } }) { Text("Top") }
+        OutlinedButton(onClick = { vm.textWholeVideo(editing.id) }) { Text("Whole video") }
+        OutlinedButton(onClick = { vm.duplicateText(editing.id) }) { Text("Duplicate") }
         OutlinedButton(onClick = { vm.textStyleToAll(editing) }) { Text("Style → all") }
-        OutlinedButton(onClick = { vm.deleteText(clip.id, editing.id) }) { Text("Delete", color = AccentPink) }
+        OutlinedButton(onClick = { vm.deleteText(editing.id) }) { Text("Delete", color = AccentPink) }
     }
 }
 
@@ -578,13 +584,76 @@ private fun StickersPanel(vm: EditorViewModel) {
             }
         }
     }
-    Text("Drag stickers on the preview. Edit or remove them in the Text panel.", fontSize = 11.sp, color = Color.Gray)
+    Text("Stickers are added at the playhead on their own track. Drag them on the preview or timeline; tap one to edit or delete it.", fontSize = 11.sp, color = Color.Gray)
+}
+
+private val keyColors = listOf(0xFF00FF00.toInt(), 0xFF00B140.toInt(), 0xFF0047BB.toInt(), 0xFF000000.toInt(), 0xFFFFFFFF.toInt())
+
+@Composable
+private fun KeyColorRow(current: Int, onPick: (Int) -> Unit, onEyedropper: () -> Unit) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Key colour", fontSize = 12.sp)
+        Box(Modifier.size(30.dp).clip(RoundedCornerShape(6.dp)).background(Color(current)).border(2.dp, Accent, RoundedCornerShape(6.dp)))
+        OutlinedButton(onClick = onEyedropper) { Text("🎯 Pick from video") }
+        keyColors.forEach { c ->
+            Box(
+                Modifier.size(26.dp).clip(CircleShape).background(Color(c))
+                    .border(if (current == c) 3.dp else 1.dp, if (current == c) Accent else Color.Gray, CircleShape)
+                    .clickable { onPick(c) },
+            )
+        }
+    }
 }
 
 @Composable
-private fun OverlayPanel(vm: EditorViewModel, clip: Clip, actions: PanelActions) {
+private fun ChromaPanel(vm: EditorViewModel, clip: Clip, actions: PanelActions) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Chroma key", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Text("Removes a green / blue screen from this clip.", fontSize = 11.sp, color = Color.Gray)
+        }
+        Switch(checked = clip.chroma, onCheckedChange = { c -> vm.updateClip(clip.id) { it.copy(chroma = c) } })
+    }
+    if (!clip.chroma) {
+        Text("To show another video behind the keyed area, use “To overlay” on this clip (it goes on top of the previous clip), or add your green-screen video with Overlay.", fontSize = 12.sp, color = Color.Gray)
+        return
+    }
+    KeyColorRow(
+        clip.keyColor,
+        onPick = { c -> vm.updateClip(clip.id) { it.copy(keyColor = c) } },
+        onEyedropper = {
+            val pos = vm.project.value?.locate(vm.position.value)
+            val t = if (pos != null && vm.project.value?.clips?.getOrNull(pos.index)?.id == clip.id) pos.mediaMs else clip.trimStartMs
+            actions.pickColor(clip.uri, clip.type, t) { c -> vm.updateClip(clip.id) { it.copy(keyColor = c) } }
+        },
+    )
+    LabeledSlider("Strength", clip.keyStrength, 0.02f..0.5f, "${(clip.keyStrength * 200).toInt()}",
+        onChange = { v -> vm.updateClip(clip.id, false) { it.copy(keyStrength = v) } }, onDone = { vm.commit() })
+    LabeledSlider("Softness", clip.keySoft, 0.01f..0.4f, "${(clip.keySoft * 250).toInt()}",
+        onChange = { v -> vm.updateClip(clip.id, false) { it.copy(keySoft = v) } }, onDone = { vm.commit() })
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Fill keyed area with", fontSize = 12.sp)
+        listOf(0xFF000000.toInt(), 0xFFFFFFFF.toInt(), 0xFF1E88E5.toInt(), 0xFFFF4D8D.toInt(), 0xFFFFE600.toInt()).forEach { c ->
+            Box(
+                Modifier.size(26.dp).clip(CircleShape).background(Color(c))
+                    .border(if (clip.keyBg == c) 3.dp else 1.dp, if (clip.keyBg == c) Accent else Color.Gray, CircleShape)
+                    .clickable { vm.updateClip(clip.id) { it.copy(keyBg = c) } },
+            )
+        }
+    }
+    Row {
+        TextButton(onClick = { vm.clipToOverlay() }) { Text("Put over previous clip", color = Accent) }
+    }
+}
+
+@Composable
+private fun OverlayPanel(vm: EditorViewModel, project: Project, actions: PanelActions) {
     val editingId by vm.editingOverlayId.collectAsState()
-    val editing = clip.overlays.firstOrNull { it.id == editingId } ?: clip.overlays.lastOrNull()
+    val editing = project.overlays.firstOrNull { it.id == editingId }
     Row(
         Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -594,54 +663,51 @@ private fun OverlayPanel(vm: EditorViewModel, clip: Clip, actions: PanelActions)
             onClick = actions.addOverlay,
             colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black),
         ) { Text("+ Photo / video") }
-        clip.overlays.forEachIndexed { i, o ->
+        project.overlays.forEachIndexed { i, o ->
             FilterChip(
                 selected = o.id == editing?.id,
-                onClick = { vm.startEditingOverlay(o.id) },
+                onClick = { vm.selectOverlay(o.id) },
                 label = { Text((if (o.type == ClipType.VIDEO) "🎞 " else "🖼 ") + "Layer ${i + 1}") },
             )
         }
     }
     if (editing == null) {
-        Text("Put a photo or video on top of this clip. Use green-screen or AI background removal to cut people out.", fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(vertical = 8.dp))
+        Text("Overlays sit on their own track above the video. Add one at the playhead, then drag it on the timeline or preview. Use chroma key or AI background removal to cut people out.", fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(vertical = 8.dp))
         return
     }
     LabeledSlider("Size", editing.scale, 0.1f..1f, "${(editing.scale * 100).toInt()}%",
-        onChange = { v -> vm.updateOverlay(clip.id, editing.id, false) { it.copy(scale = v) } }, onDone = { vm.commit() })
+        onChange = { v -> vm.updateOverlay(editing.id, false) { it.copy(scale = v) } }, onDone = { vm.commit() })
     LabeledSlider("Opacity", editing.opacity, 0.1f..1f, "${(editing.opacity * 100).toInt()}%",
-        onChange = { v -> vm.updateOverlay(clip.id, editing.id, false) { it.copy(opacity = v) } }, onDone = { vm.commit() })
+        onChange = { v -> vm.updateOverlay(editing.id, false) { it.copy(opacity = v) } }, onDone = { vm.commit() })
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Green screen (chroma key)", modifier = Modifier.weight(1f), fontSize = 13.sp)
-        Switch(checked = editing.chroma, onCheckedChange = { c -> vm.updateOverlay(clip.id, editing.id) { it.copy(chroma = c) } })
+        Text("🟩 Chroma key (green screen)", modifier = Modifier.weight(1f), fontSize = 13.sp)
+        Switch(checked = editing.chroma, onCheckedChange = { c -> vm.updateOverlay(editing.id) { it.copy(chroma = c) } })
     }
     if (editing.chroma) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Key colour", fontSize = 12.sp)
-            listOf(0xFF00FF00.toInt(), 0xFF00B140.toInt(), 0xFF0047BB.toInt(), 0xFF000000.toInt(), 0xFFFFFFFF.toInt()).forEach { c ->
-                Box(
-                    Modifier.size(26.dp).clip(CircleShape).background(Color(c))
-                        .border(if (editing.keyColor == c) 3.dp else 1.dp, if (editing.keyColor == c) Accent else Color.Gray, CircleShape)
-                        .clickable { vm.updateOverlay(clip.id, editing.id) { it.copy(keyColor = c) } },
-                )
-            }
-        }
+        KeyColorRow(
+            editing.keyColor,
+            onPick = { c -> vm.updateOverlay(editing.id) { it.copy(keyColor = c) } },
+            onEyedropper = {
+                val t = if (editing.type == ClipType.VIDEO) ((vm.position.value - editing.startMs).coerceAtLeast(0) % editing.srcDurationMs.coerceAtLeast(1)) else 0L
+                actions.pickColor(editing.uri, editing.type, t) { c -> vm.updateOverlay(editing.id) { it.copy(keyColor = c) } }
+            },
+        )
         LabeledSlider("Strength", editing.keyStrength, 0.05f..0.8f, "${(editing.keyStrength * 100).toInt()}",
-            onChange = { v -> vm.updateOverlay(clip.id, editing.id, false) { it.copy(keyStrength = v) } }, onDone = { vm.commit() })
+            onChange = { v -> vm.updateOverlay(editing.id, false) { it.copy(keyStrength = v) } }, onDone = { vm.commit() })
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Remove background (AI)", fontSize = 13.sp)
             Text("Cuts out people. Slower to export for videos.", fontSize = 11.sp, color = Color.Gray)
         }
-        Switch(checked = editing.removeBg, onCheckedChange = { c -> vm.updateOverlay(clip.id, editing.id) { it.copy(removeBg = c) } })
+        Switch(checked = editing.removeBg, onCheckedChange = { c -> vm.updateOverlay(editing.id) { it.copy(removeBg = c) } })
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-        OutlinedButton(onClick = { vm.updateOverlay(clip.id, editing.id) { it.copy(x = 0f, y = 0f, scale = 1f) } }) { Text("Full") }
-        OutlinedButton(onClick = { vm.updateOverlay(clip.id, editing.id) { it.copy(x = 0.55f, y = 0.6f, scale = 0.35f) } }) { Text("Corner") }
-        OutlinedButton(onClick = { vm.updateOverlay(clip.id, editing.id) { it.copy(x = 0f, y = 0f) } }) { Text("Center") }
-        OutlinedButton(onClick = { vm.deleteOverlay(clip.id, editing.id) }) { Text("Delete", color = AccentPink) }
+        OutlinedButton(onClick = { vm.updateOverlay(editing.id) { it.copy(x = 0f, y = 0f, scale = 1f) } }) { Text("Full") }
+        OutlinedButton(onClick = { vm.updateOverlay(editing.id) { it.copy(x = 0.55f, y = 0.6f, scale = 0.35f) } }) { Text("Corner") }
+        OutlinedButton(onClick = { vm.updateOverlay(editing.id) { it.copy(x = 0f, y = 0f) } }) { Text("Center") }
+        OutlinedButton(onClick = { vm.deleteOverlay(editing.id) }) { Text("Delete", color = AccentPink) }
     }
-    Text("Drag the layer on the preview to move it.", fontSize = 11.sp, color = Color.Gray)
 }
 
 @Composable

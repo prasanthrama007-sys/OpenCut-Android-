@@ -240,7 +240,7 @@ class PipOverlay(
                 still ?: loadImage().also { still = it }
             } else {
                 val dur = item.srcDurationMs.coerceAtLeast(1)
-                val frameMs = (t - item.startMs).coerceAtLeast(0) % dur
+                val frameMs = (t - item.startMs + item.leadMs).coerceAtLeast(0) % dur
                 val key = frameMs / 33
                 val prev = last
                 if (key == lastKey && prev != null) prev else {

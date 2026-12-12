@@ -24,6 +24,8 @@ import com.opencut.editor.model.ProjectRepository
 import com.opencut.editor.model.Templates
 import com.opencut.editor.model.TextItem
 import com.opencut.editor.model.newId
+import com.opencut.editor.update.AppSettings
+import com.opencut.editor.update.Updater
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -40,7 +42,17 @@ import java.util.Locale
 
 enum class Panel {
     TRIM, SPEED, VOLUME, FILTERS, ADJUST, EFFECTS, ANIMATION, TRANSITION, TEXT, STICKERS, OVERLAY,
-    CAPTIONS, CANVAS, AUDIO, SFX, TEMPLATES
+    CAPTIONS, CANVAS, AUDIO, SFX, TEMPLATES, CHROMA
+}
+
+sealed interface UpdateState {
+    data object Idle : UpdateState
+    data object Checking : UpdateState
+    data class UpToDate(val latest: String) : UpdateState
+    data class Available(val release: Updater.Release) : UpdateState
+    data class Downloading(val release: Updater.Release, val progress: Int) : UpdateState
+    data class Ready(val release: Updater.Release, val file: File) : UpdateState
+    data class Error(val message: String) : UpdateState
 }
 
 sealed interface ExportState {
@@ -53,6 +65,11 @@ sealed interface ExportState {
 class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     private val repo = ProjectRepository(app)
+    val settings = AppSettings(app)
+
+    private val _update = MutableStateFlow<UpdateState>(UpdateState.Idle)
+    val updateState: StateFlow<UpdateState> = _update.asStateFlow()
+    @Volatile private var cancelDownload = false
     val preview = PreviewController(app)
     private val exporter = VideoExporter(app)
 
@@ -115,6 +132,84 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- projects
 
+    private fun probe(uri: Uri): Clip? {
+        val c = MediaProbe.toClip(getApplication(), uri) ?: return null
+        return if (c.type == ClipType.IMAGE) c.copy(trimStartMs = 0, trimEndMs = settings.photoDurationMs) else c
+    }
+
+    // ---------------------------------------------------------------- updates
+
+    /** Checks GitHub for a newer release. Silent checks respect the auto-check setting and a 6 h interval. */
+    fun checkForUpdates(manual: Boolean) {
+        if (!manual) {
+            if (!settings.autoCheckUpdates) return
+            if (System.currentTimeMillis() - settings.lastUpdateCheck < 6 * 3600_000L) return
+        }
+        val st = _update.value
+        if (st is UpdateState.Checking || st is UpdateState.Downloading) return
+        _update.value = UpdateState.Checking
+        viewModelScope.launch {
+            try {
+                val r = withContext(Dispatchers.IO) { Updater.fetchLatest() }
+                settings.lastUpdateCheck = System.currentTimeMillis()
+                _update.value = when {
+                    r == null -> UpdateState.Error("No downloadable release found")
+                    Updater.isNewer(r) && (manual || settings.skippedVersion != r.versionCode) -> UpdateState.Available(r)
+                    else -> UpdateState.UpToDate(r.tag)
+                }
+            } catch (e: Exception) {
+                _update.value = if (manual) UpdateState.Error(e.message ?: "Could not reach GitHub") else UpdateState.Idle
+            }
+        }
+    }
+
+    fun skipUpdate(r: Updater.Release) {
+        settings.skippedVersion = r.versionCode
+        _update.value = UpdateState.Idle
+    }
+
+    fun downloadUpdate(r: Updater.Release) {
+        cancelDownload = false
+        _update.value = UpdateState.Downloading(r, 0)
+        viewModelScope.launch {
+            try {
+                val f = withContext(Dispatchers.IO) {
+                    Updater.download(getApplication(), r, { p ->
+                        viewModelScope.launch(Dispatchers.Main) {
+                            if (_update.value is UpdateState.Downloading) _update.value = UpdateState.Downloading(r, p)
+                        }
+                    }, { cancelDownload })
+                }
+                _update.value = UpdateState.Ready(r, f)
+                installUpdate()
+            } catch (e: Exception) {
+                _update.value = if (cancelDownload) UpdateState.Available(r) else UpdateState.Error(e.message ?: "Download failed")
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        cancelDownload = true
+    }
+
+    /** Returns false when the user must first allow installs from OpenCut. */
+    fun installUpdate(): Boolean {
+        val st = _update.value as? UpdateState.Ready ?: return true
+        val ctx = getApplication<Application>()
+        if (!Updater.canInstall(ctx)) {
+            toast("Allow OpenCut to install updates, then tap Install again")
+            Updater.openInstallPermissionSettings(ctx)
+            return false
+        }
+        return try {
+            Updater.install(ctx, st.file)
+            true
+        } catch (e: Exception) {
+            toast("Could not open the installer: ${e.message}")
+            false
+        }
+    }
+
     fun refreshProjects() {
         viewModelScope.launch {
             _projects.value = withContext(Dispatchers.IO) { repo.list() }
@@ -125,14 +220,15 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
             _busy.value = "Importing…"
-            val clips = withContext(Dispatchers.IO) { uris.mapNotNull { MediaProbe.toClip(getApplication(), it) } }
+            val clips = withContext(Dispatchers.IO) { uris.mapNotNull { probe(it) } }
             _busy.value = null
             if (clips.isEmpty()) {
                 toast("Could not read the selected media")
                 return@launch
             }
             val name = "Project " + SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()).format(Date())
-            val p = Project(name = name, clips = clips)
+            val aspect = runCatching { Aspect.valueOf(settings.defaultAspect) }.getOrDefault(Aspect.R9_16)
+            val p = Project(name = name, clips = clips, aspect = aspect)
             withContext(Dispatchers.IO) { repo.save(p) }
             onCreated(p.id)
         }
@@ -238,7 +334,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     private val clipPanels = setOf(
         Panel.TRIM, Panel.SPEED, Panel.VOLUME, Panel.FILTERS, Panel.ADJUST, Panel.EFFECTS, Panel.ANIMATION,
-        Panel.TRANSITION, Panel.TEXT, Panel.STICKERS, Panel.OVERLAY,
+        Panel.TRANSITION, Panel.CHROMA, Panel.TEXT, Panel.OVERLAY,
     )
 
     private fun setProject(p: Project) {
@@ -248,6 +344,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             if (_panel.value in clipPanels) _panel.value = null
         }
         if (_selectedAudio.value != null && p.audio.none { it.id == _selectedAudio.value }) _selectedAudio.value = null
+        if (_editingTextId.value != null && p.texts.none { it.id == _editingTextId.value }) {
+            _editingTextId.value = null
+            if (_panel.value == Panel.TEXT) _panel.value = null
+        }
+        if (_editingOverlayId.value != null && p.overlays.none { it.id == _editingOverlayId.value }) _editingOverlayId.value = null
         preview.update(p)
         persist(p)
         updateUndoFlags()
@@ -335,7 +436,25 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun selectAudio(id: String?) {
         _selectedAudio.value = id
         _selected.value = null
+        _editingTextId.value = null
+        _editingOverlayId.value = null
         _panel.value = if (id != null) Panel.AUDIO else null
+    }
+
+    fun selectText(id: String?) {
+        _selected.value = null
+        _selectedAudio.value = null
+        _editingOverlayId.value = null
+        _editingTextId.value = id
+        _panel.value = if (id != null) Panel.TEXT else null
+    }
+
+    fun selectOverlay(id: String?) {
+        _selected.value = null
+        _selectedAudio.value = null
+        _editingTextId.value = null
+        _editingOverlayId.value = id
+        _panel.value = if (id != null) Panel.OVERLAY else null
     }
 
     fun openPanel(panel: Panel) {
@@ -379,7 +498,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     fun addMedia(uris: List<Uri>) {
         if (uris.isEmpty() || _project.value == null) return
         runBusy("Importing…") {
-            val newClips = withContext(Dispatchers.IO) { uris.mapNotNull { MediaProbe.toClip(getApplication(), it) } }
+            val newClips = withContext(Dispatchers.IO) { uris.mapNotNull { probe(it) } }
             if (newClips.isEmpty()) {
                 toast("Could not read the selected media")
                 return@runBusy
@@ -599,7 +718,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun applyTemplate(id: String) {
         if (_project.value?.clips.isNullOrEmpty()) return
-        mutate { Templates.apply(id, it) }
+        mutate { Templates.apply(id, it).liftLayers() }
         toast("Template applied — undo to revert")
     }
 
@@ -608,66 +727,113 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         return p.clips.firstOrNull { it.id == _selected.value }
     }
 
-    // ---------------------------------------------------------------- text & stickers
+    // ---------------------------------------------------------------- text & stickers (free timeline layers)
+
+    /** A new layer starts at the playhead and lasts the default length (clamped to the video). */
+    private fun layerWindow(lengthMs: Long): Pair<Long, Long> {
+        val total = _project.value?.durationMs ?: 0L
+        if (total <= 0) return Pair(0L, lengthMs)
+        val start = _position.value.coerceIn(0L, (total - 300).coerceAtLeast(0L))
+        val end = (start + lengthMs).coerceAtMost(total).coerceAtLeast(start + 300)
+        return Pair(start, end)
+    }
 
     fun startEditingText(id: String?) {
         _editingTextId.value = id
     }
 
     fun addText(text: String = "Your text", size: Float = 0.06f, bold: Boolean = true): String? {
-        val clip = ensureSelection() ?: run {
+        if (_project.value?.clips.isNullOrEmpty()) {
             toast("Add a clip first")
             return null
         }
-        val t = TextItem(text = text, size = size, bold = bold, shadow = true)
-        updateClip(clip.id) { it.copy(texts = it.texts + t) }
-        _editingTextId.value = t.id
+        val (s0, e0) = layerWindow(settings.textDurationMs)
+        val t = TextItem(text = text, size = size, bold = bold, shadow = true, startMs = s0, endMs = e0)
+        mutate { it.copy(texts = it.texts + t) }
+        selectText(t.id)
         return t.id
     }
 
     fun addSticker(emoji: String) {
-        val clip = ensureSelection() ?: run {
+        if (_project.value?.clips.isNullOrEmpty()) {
             toast("Add a clip first")
             return
         }
-        val t = TextItem(text = emoji, size = 0.12f, bold = false, y = 0.3f)
-        updateClip(clip.id) { it.copy(texts = it.texts + t) }
+        val (s0, e0) = layerWindow(settings.textDurationMs)
+        val t = TextItem(text = emoji, size = 0.12f, bold = false, y = 0.3f, kind = "sticker", startMs = s0, endMs = e0)
+        mutate { it.copy(texts = it.texts + t) }
+        _editingTextId.value = t.id
     }
 
-    fun updateText(clipId: String, textId: String, record: Boolean = true, f: (TextItem) -> TextItem) {
-        updateClip(clipId, record) { c -> c.copy(texts = c.texts.map { if (it.id == textId) f(it) else it }) }
+    fun updateText(textId: String, record: Boolean = true, f: (TextItem) -> TextItem) {
+        mutate(record) { pr -> pr.copy(texts = pr.texts.map { if (it.id == textId) f(it) else it }) }
     }
 
-    fun deleteText(clipId: String, textId: String) {
-        updateClip(clipId) { c -> c.copy(texts = c.texts.filterNot { it.id == textId }) }
-        if (_editingTextId.value == textId) _editingTextId.value = null
-    }
-
-    /** Copies a text layer onto every other clip so it shows for the whole video. */
-    fun textToAllClips(clipId: String, textId: String) {
-        val p = _project.value ?: return
-        val t = p.clips.firstOrNull { it.id == clipId }?.texts?.firstOrNull { it.id == textId } ?: return
-        mutate { pr ->
-            pr.copy(clips = pr.clips.map { c ->
-                if (c.id == clipId) c else c.copy(texts = c.texts + t.copy(id = newId(), startMs = 0, endMs = -1))
-            })
+    fun deleteText(textId: String) {
+        mutate { pr -> pr.copy(texts = pr.texts.filterNot { it.id == textId }) }
+        if (_editingTextId.value == textId) {
+            _editingTextId.value = null
+            if (_panel.value == Panel.TEXT) _panel.value = null
         }
-        toast("Text added to all clips")
+    }
+
+    fun duplicateText(textId: String) {
+        val t = _project.value?.texts?.firstOrNull { it.id == textId } ?: return
+        val len = (if (t.endMs < 0) 3000 else t.endMs - t.startMs).coerceAtLeast(300)
+        val total = _project.value?.durationMs ?: return
+        val start = (t.endMs.coerceAtLeast(t.startMs)).coerceAtMost((total - 300).coerceAtLeast(0))
+        val copy = t.copy(id = newId(), startMs = start, endMs = (start + len).coerceAtMost(total))
+        mutate { it.copy(texts = it.texts + copy) }
+        selectText(copy.id)
+    }
+
+    /** Makes a text layer cover the whole video. */
+    fun textWholeVideo(textId: String) {
+        val total = _project.value?.durationMs ?: return
+        updateText(textId) { it.copy(startMs = 0, endMs = total) }
+        toast("Text now shows for the whole video")
     }
 
     /** Copies the style (font, colour, size, effects) of one text layer to every text layer. */
     fun textStyleToAll(src: TextItem) {
         mutate { pr ->
-            pr.copy(clips = pr.clips.map { c ->
-                c.copy(texts = c.texts.map {
-                    it.copy(
-                        color = src.color, size = src.size, bold = src.bold, background = src.background,
-                        font = src.font, outline = src.outline, shadow = src.shadow, anim = src.anim,
-                    )
-                })
+            pr.copy(texts = pr.texts.map {
+                if (it.kind == "sticker") it else it.copy(
+                    color = src.color, size = src.size, bold = src.bold, background = src.background,
+                    font = src.font, outline = src.outline, shadow = src.shadow, anim = src.anim,
+                )
             })
         }
         toast("Style applied to all text")
+    }
+
+    /** Moves / resizes a layer on the timeline. */
+    fun moveTextOnTimeline(id: String, deltaStart: Long, deltaEnd: Long) {
+        val total = _project.value?.durationMs ?: return
+        updateText(id, record = false) { t ->
+            val end0 = if (t.endMs < 0) total else t.endMs
+            moveWindow(t.startMs, end0, deltaStart, deltaEnd, total).let { (a, b) -> t.copy(startMs = a, endMs = b) }
+        }
+    }
+
+    fun moveOverlayOnTimeline(id: String, deltaStart: Long, deltaEnd: Long) {
+        val total = _project.value?.durationMs ?: return
+        updateOverlay(id, record = false) { o ->
+            val end0 = if (o.endMs < 0) total else o.endMs
+            moveWindow(o.startMs, end0, deltaStart, deltaEnd, total).let { (a, b) -> o.copy(startMs = a, endMs = b) }
+        }
+    }
+
+    private fun moveWindow(start: Long, end: Long, ds: Long, de: Long, total: Long): Pair<Long, Long> {
+        val len = end - start
+        return if (ds == de) {
+            val ns = (start + ds).coerceIn(0L, (total - len).coerceAtLeast(0L))
+            Pair(ns, ns + len)
+        } else {
+            val ns = (start + ds).coerceIn(0L, end - 200)
+            val ne = (end + de).coerceIn(ns + 200, maxOf(total, ns + 200))
+            Pair(ns, ne)
+        }
     }
 
     // ---------------------------------------------------------------- overlays (picture in picture)
@@ -677,7 +843,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun addOverlay(uri: Uri) {
-        val clip = ensureSelection() ?: run {
+        val p = _project.value ?: return
+        if (p.clips.isEmpty()) {
             toast("Add a clip first")
             return
         }
@@ -687,19 +854,45 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 toast("Could not read that file")
                 return@runBusy
             }
-            updateClip(clip.id) { it.copy(overlays = it.overlays + o) }
-            _editingOverlayId.value = o.id
-            _panel.value = Panel.OVERLAY
+            val len = if (o.type == ClipType.VIDEO) o.srcDurationMs else settings.photoDurationMs
+            val (s0, e0) = layerWindow(len)
+            val item = o.copy(startMs = s0, endMs = e0)
+            mutate { it.copy(overlays = it.overlays + item) }
+            selectOverlay(item.id)
         }
     }
 
-    fun updateOverlay(clipId: String, overlayId: String, record: Boolean = true, f: (OverlayItem) -> OverlayItem) {
-        updateClip(clipId, record) { c -> c.copy(overlays = c.overlays.map { if (it.id == overlayId) f(it) else it }) }
+    fun updateOverlay(overlayId: String, record: Boolean = true, f: (OverlayItem) -> OverlayItem) {
+        mutate(record) { pr -> pr.copy(overlays = pr.overlays.map { if (it.id == overlayId) f(it) else it }) }
     }
 
-    fun deleteOverlay(clipId: String, overlayId: String) {
-        updateClip(clipId) { c -> c.copy(overlays = c.overlays.filterNot { it.id == overlayId }) }
-        if (_editingOverlayId.value == overlayId) _editingOverlayId.value = null
+    fun deleteOverlay(overlayId: String) {
+        mutate { pr -> pr.copy(overlays = pr.overlays.filterNot { it.id == overlayId }) }
+        if (_editingOverlayId.value == overlayId) {
+            _editingOverlayId.value = null
+            if (_panel.value == Panel.OVERLAY) _panel.value = null
+        }
+    }
+
+    /** Turns a main-track clip into an overlay layer above the previous clip (for green-screen footage). */
+    fun clipToOverlay() {
+        val p = _project.value ?: return
+        val c = selectedClip() ?: return
+        val idx = p.clips.indexOfFirst { it.id == c.id }
+        if (idx <= 0) {
+            toast("Put another clip before this one to use it as the background")
+            return
+        }
+        val start = p.clipStartMs(idx - 1)
+        val o = OverlayItem(
+            uri = c.uri, type = c.type, srcW = c.srcW, srcH = c.srcH,
+            srcDurationMs = if (c.type == ClipType.VIDEO) c.sourceDurationMs else 0,
+            x = 0f, y = 0f, scale = 1f, chroma = true, keyColor = c.keyColor,
+            startMs = start, endMs = start + minOf(c.mediaDurationMs, p.clips[idx - 1].durationMs),
+        )
+        mutate { pr -> pr.copy(clips = pr.clips.filterNot { it.id == c.id }, overlays = pr.overlays + o) }
+        selectOverlay(o.id)
+        toast("Clip moved to an overlay with chroma key")
     }
 
     // ---------------------------------------------------------------- captions
@@ -735,20 +928,22 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 return@runBusy
             }
             mutate { pr ->
-                pr.copy(clips = pr.clips.map { c ->
-                    val add = results[c.id] ?: return@map c
-                    val keep = if (replaceExisting) c.texts.filterNot { it.anim == "caption" || isCaption(it) } else c.texts
-                    c.copy(texts = keep + add)
-                })
+                val add = ArrayList<TextItem>()
+                pr.clips.forEachIndexed { i, c ->
+                    val start = pr.clipStartMs(i)
+                    results[c.id]?.forEach { t -> add.add(t.copy(startMs = start + t.startMs, endMs = start + t.endMs, kind = "caption")) }
+                }
+                val keep = if (replaceExisting) pr.texts.filterNot { isCaption(it) } else pr.texts
+                pr.copy(texts = keep + add)
             }
             toast("Added $count captions")
         }
     }
 
-    private fun isCaption(t: TextItem) = t.y <= -0.6f && t.endMs > 0 && t.outline
+    private fun isCaption(t: TextItem) = t.kind == "caption"
 
     fun removeCaptions() {
-        mutate { pr -> pr.copy(clips = pr.clips.map { c -> c.copy(texts = c.texts.filterNot { isCaption(it) }) }) }
+        mutate { pr -> pr.copy(texts = pr.texts.filterNot { isCaption(it) }) }
     }
 
     // ---------------------------------------------------------------- audio tracks
