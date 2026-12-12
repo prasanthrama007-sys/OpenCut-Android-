@@ -39,13 +39,16 @@ jobs:
           set -o pipefail
           gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
 
-      - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk OpenCut-v1.0.${{ github.run_number }}.apk
+      - name: Rename APKs
+        run: |
+          ls app/build/outputs/apk/release/
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk OpenCut-v1.0.${{ github.run_number }}.apk
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk OpenCut-v1.0.${{ github.run_number }}-older-32bit-phones.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: OpenCut-apk
-          path: OpenCut-v1.0.${{ github.run_number }}.apk
+          path: OpenCut-v1.0.${{ github.run_number }}*.apk
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -53,9 +56,12 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: OpenCut v1.0.${{ github.run_number }}
           make_latest: "true"
-          files: OpenCut-v1.0.${{ github.run_number }}.apk
+          files: |
+            OpenCut-v1.0.${{ github.run_number }}.apk
+            OpenCut-v1.0.${{ github.run_number }}-older-32bit-phones.apk
           body: |
             Download **OpenCut-v1.0.${{ github.run_number }}.apk** below and open it on your Android phone (Android 10+).
+            Very old or low-end 32-bit phones: use the `-older-32bit-phones.apk` file instead.
             If Android asks, allow "Install unknown apps" for your browser or file manager.
 
       - name: Report build failure as an issue
